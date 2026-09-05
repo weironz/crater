@@ -228,6 +228,8 @@ resources:
   - image_present:
       materials: [img-apiserver, img-cm, img-scheduler, img-proxy, img-coredns,
                   img-pause, img-etcd, img-flannel, img-flannel-cni]
+      # 本蓝图安装的是 containerd，不依赖（也不安装）Docker。
+      runtime: ctr
       namespace: k8s.io
     when: params.preload_images
 

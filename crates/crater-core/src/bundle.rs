@@ -209,14 +209,53 @@ impl BundleStage {
             .await
             .map_err(|e| anyhow::anyhow!("pull image '{reference}': {e}"))?;
 
-        // Store config + each layer as content-addressed blobs.
+        // `oci-client` 并发取 layer；返回的 `img.layers` 因此不是 API 保证的
+        // manifest 顺序。镜像 config 的 diff_ids 才是 rootfs 叠层的真顺序。
+        // 把并发返回的字节原样塞回 descriptor 会造出一个 blob 都对、却无法
+        // import 的镜像：containerd 解第二层时会拿到第五层的 diff ID。
+        let config: serde_json::Value = serde_json::from_slice(&img.config.data)
+            .map_err(|e| anyhow::anyhow!("image '{reference}' config is not JSON: {e}"))?;
+        let expected_diff_ids: Vec<String> = config["rootfs"]["diff_ids"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("image '{reference}' config has no rootfs.diff_ids"))?
+            .iter()
+            .map(|v| {
+                v.as_str().map(str::to_string).ok_or_else(|| {
+                    anyhow::anyhow!("image '{reference}' config has a non-string diff_id")
+                })
+            })
+            .collect::<crate::Result<_>>()?;
+        if expected_diff_ids.len() != img.layers.len() {
+            anyhow::bail!(
+                "image '{reference}' config has {} diff_ids but registry returned {} layers",
+                expected_diff_ids.len(),
+                img.layers.len()
+            );
+        }
+
+        // Store config + each layer as content-addressed blobs, keyed by the
+        // uncompressed diff ID so we can restore the manifest order above.
         let (cfg_digest, cfg_size) = self.store_raw(&img.config.data)?;
-        let mut layers_json = Vec::new();
+        let mut layers_by_diff_id = Vec::new();
         for layer in &img.layers {
             let (d, sz) = self.store_raw(&layer.data)?;
-            layers_json.push(json!({
-                "mediaType": layer.media_type, "digest": format!("sha256:{d}"), "size": sz
-            }));
+            let diff_id = layer_diff_id(&layer.data)?;
+            layers_by_diff_id.push((
+                diff_id,
+                json!({
+                    "mediaType": layer.media_type, "digest": format!("sha256:{d}"), "size": sz
+                }),
+            ));
+        }
+        let mut layers_json = Vec::with_capacity(expected_diff_ids.len());
+        for expected in expected_diff_ids {
+            let Some(pos) = layers_by_diff_id
+                .iter()
+                .position(|(got, _)| got == &expected)
+            else {
+                anyhow::bail!("image '{reference}' is missing layer for config diff_id {expected}");
+            };
+            layers_json.push(layers_by_diff_id.remove(pos).1);
         }
         // Synthesize a self-consistent OCI image manifest over our stored blobs.
         let manifest = json!({
@@ -512,6 +551,29 @@ impl BundleStage {
     }
 }
 
+/// OCI config 的 `rootfs.diff_ids` 指向 layer 解压后的 tar 字节，而 manifest
+/// descriptor 指向压缩层本身。这里流式求前者，避免为大层再复制一份内存。
+fn layer_diff_id(data: &[u8]) -> crate::Result<String> {
+    use flate2::read::GzDecoder;
+
+    let is_gzip = data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b;
+    let mut reader: Box<dyn Read> = if is_gzip {
+        Box::new(GzDecoder::new(data))
+    } else {
+        Box::new(data)
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
+
 /// Tar a directory into an in-memory plain tar (used for the components layer).
 fn tar_dir_to_vec(dir: &Path) -> crate::Result<Vec<u8>> {
     let mut tar = tar::Builder::new(Vec::new());
@@ -717,6 +779,26 @@ pub fn read_file(path: &Path) -> crate::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_diff_id_is_the_uncompressed_digest() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let raw = b"layer contents";
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(raw).unwrap();
+        let compressed = gzip.finish().unwrap();
+
+        assert_eq!(
+            layer_diff_id(&compressed).unwrap(),
+            format!("sha256:{}", sha256_hex(raw))
+        );
+        assert_eq!(
+            layer_diff_id(raw).unwrap(),
+            format!("sha256:{}", sha256_hex(raw))
+        );
+    }
 
     #[test]
     fn sha256_known_vector() {
