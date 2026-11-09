@@ -2,12 +2,10 @@ name: release
 
 # 打 tag 即发版;也可手工触发(需给出已存在的 tag)。
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的 tag(须已存在,如 v0.1.1)"
+        description: 要发布的 tag(须已存在,如 v0.1.1)
         required: true
 
 env:

@@ -5,8 +5,7 @@
 name: project-add
 
 on:
-  issues:
-    types: [opened, reopened]
+  workflow_dispatch: {}
 
 jobs:
   add:
