@@ -97,6 +97,52 @@ build-windows target="x86_64-pc-windows-msvc":
     rm -rf "dist/.pkg-${TARGET}"
     echo "OK -> dist/crater-windows-${ARCH}.exe & dist/crater-${TARGET}.*"
 
+# 本地一键版本发布(改版本 → 零警告测试门禁 → 构建 Windows + Linux musl → 提交打 tag → gh release 发布)
+# 用法: just release v0.3.5
+[windows]
+release version:
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts\release-local.ps1 -Version {{version}}
+
+# 本地版本发布演练(只构建与生成 SHA256SUMS,不提交/不打 tag/不推 GitHub Release)
+[windows]
+release-dry-run version:
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts\release-local.ps1 -Version {{version}} -DryRun
+
+# 本地一键版本发布(Unix:改版本 → check → 打包 Linux musl → 提交打 tag → gh release 发布)
+[unix]
+release version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    VER="{{version}}"
+    VER="${VER#v}"
+    TAG="v${VER}"
+    [[ "$(git branch --show-current)" == "main" ]] || { echo "请在 main 分支执行发布" >&2; exit 1; }
+    [[ -z "$(git status --porcelain)" ]] || { echo "工作区不干净,请先提交或暂存改动" >&2; exit 1; }
+    gh auth status >/dev/null
+    sed -i.bak -E "0,/^version *= *\"[^\"]+\"/s//version = \"${VER}\"/" Cargo.toml && rm -f Cargo.toml.bak
+    cargo update --workspace --offline
+    just check
+    scripts/build-musl.sh x86_64
+    REL_DIR="dist/release-${TAG}"
+    rm -rf "$REL_DIR" && mkdir -p "$REL_DIR/.pkg"
+    cp "dist/crater-linux-x86_64" "$REL_DIR/.pkg/crater"
+    strip "$REL_DIR/.pkg/crater" || true
+    tar -czf "$REL_DIR/crater-x86_64-unknown-linux-musl.tar.gz" -C "$REL_DIR/.pkg" crater
+    rm -rf "$REL_DIR/.pkg"
+    (cd "$REL_DIR" && sha256sum *.tar.gz > SHA256SUMS)
+    if [[ -n "$(git status --porcelain Cargo.toml Cargo.lock)" ]]; then
+        git add Cargo.toml Cargo.lock
+        git commit -m "chore(release): ${TAG}"
+    fi
+    git tag -l "$TAG" | grep -qx "$TAG" || git tag -a "$TAG" -m "$TAG"
+    git push origin main
+    git push origin "$TAG"
+    if gh release view "$TAG" >/dev/null 2>&1; then
+        gh release upload "$TAG" "$REL_DIR"/*.tar.gz "$REL_DIR/SHA256SUMS" --clobber
+    else
+        gh release create "$TAG" --title "crater ${TAG}" --generate-notes --verify-tag "$REL_DIR"/*.tar.gz "$REL_DIR/SHA256SUMS"
+    fi
+
 # 全量测试
 test:
     cargo test --release
