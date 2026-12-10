@@ -39,8 +39,12 @@ try {
         gh auth status | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "gh CLI is not authenticated (run `gh auth login`)." }
     }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     docker info 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    $dockerOk = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = $prevEap
+    if (-not $dockerOk) {
         throw "Docker is required to build the Linux static musl release artifact locally."
     }
 
@@ -206,8 +210,12 @@ echo "Verified Linux static musl binary: $GOT"
     # 8. Publish GitHub Release via gh CLI.
     $uploadFiles = @($archives | ForEach-Object { $_.FullName }) + @($sumsPath)
     Write-Host "==> Publishing GitHub Release $Tag" -ForegroundColor Cyan
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     gh release view $Tag 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) {
+    $releaseExists = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = $prevEap
+    if ($releaseExists) {
         gh release upload $Tag @uploadFiles --clobber
         if ($LASTEXITCODE -ne 0) { throw "gh release upload failed." }
     } else {
