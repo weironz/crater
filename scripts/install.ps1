@@ -1,4 +1,4 @@
-﻿# crater one-line installer for Windows (PowerShell 5.1 & PowerShell 7+).
+# crater one-line installer for Windows (PowerShell 5.1 & PowerShell 7+).
 #
 #   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/weironz/crater/main/scripts/install.ps1 | iex"
 #
