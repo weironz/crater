@@ -3,8 +3,8 @@ resolver = "2"
 members = ["crates/crater-core", "crates/crater-cli", "crates/crater-ir"]
 
 # Dev-build speed (D-079): cut debug-info volume (codegen + linker handle far less
-# data) while keeping backtraces; deps get no debug info at all — we never step
-# into them — shrinking the link further. Pair with mold (.cargo/config.toml).
+# data) while keeping backtraces; deps get no debug info at all 鈥?we never step
+# into them 鈥?shrinking the link further. Pair with mold (.cargo/config.toml).
 [profile.dev]
 debug = "line-tables-only"
 split-debuginfo = "unpacked"
@@ -12,9 +12,9 @@ split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 debug = false
 
-# Release = the SHIPPED binary (also pushed to targets in agent mode), so优化体积:
-# strip 符号 + 跨 crate LTO + 单 codegen 单元 + panic=abort(去 unwind 表)。
-# 100MB debug → ~一二十 MB。构建较慢(一次性)。
+# Release = the SHIPPED binary (also pushed to targets in agent mode), so浼樺寲浣撶Н:
+# strip 绗﹀彿 + 璺?crate LTO + 鍗?codegen 鍗曞厓 + panic=abort(鍘?unwind 琛?銆?
+# 100MB debug 鈫?~涓€浜屽崄 MB銆傛瀯寤鸿緝鎱?涓€娆℃€?銆?
 [profile.release]
 opt-level = "s"
 lto = "thin"
@@ -23,7 +23,7 @@ strip = true
 panic = "abort"
 
 [workspace.package]
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/weironz/crater"
@@ -36,9 +36,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "ne
 async-trait = "0.1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-clap = { version = "4", features = ["derive", "env"] }   # env: --workspace 可用 CRATER_WORKSPACE 给
+clap = { version = "4", features = ["derive", "env"] }   # env: --workspace 鍙敤 CRATER_WORKSPACE 缁?
 russh = "0.45"             # M1: SSH executor (pure Rust; API pinned to 0.45.x)
-russh-sftp = "4.0"         # 流式 SFTP 上传/拉回 (与 russh channel.into_stream() 直连)
+russh-sftp = "4.0"         # 娴佸紡 SFTP 涓婁紶/鎷夊洖 (涓?russh channel.into_stream() 鐩磋繛)
 base64 = "0.22"            # M1: push rendered files to target via base64
 minijinja = "2"            # D-075: template-layer rendering (declarative iteration)
 # M2: offline bundle build/deploy + M4 AI (reqwest shared)
