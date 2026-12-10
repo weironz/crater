@@ -35,8 +35,7 @@ pub struct JobMeta {
 }
 
 fn jobs_root() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    Path::new(&home).join(".crater").join("jobs")
+    crater_core::store::ImageStore::home().join("jobs")
 }
 
 /// plan 闸门:plan 成功时把(蓝图 sha, inventory sha, 参数快照)钉进闸门文件;
@@ -45,8 +44,9 @@ fn jobs_root() -> PathBuf {
 /// **参数也在快照里** —— 否则同一份文件、两次不同的 --set,后者可以骑着
 /// 前者的 plan 直接过闸(评审抓出的洞)。
 fn gate_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".crater").join("ui").join("plans")
+    crater_core::store::ImageStore::home()
+        .join("ui")
+        .join("plans")
 }
 
 fn gate_key(blueprint: &str, inventory: &str) -> String {
@@ -158,6 +158,39 @@ fn write_meta(m: &JobMeta) {
     }
 }
 
+/// 跨平台检查 PID 是否存活。
+///
+/// Unix 用 `kill(pid, 0)`(Linux 与 macOS 均成立,不依赖 `/proc`);
+/// Windows 用 `tasklist` 按 PID 过滤查询。
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // kill(pid, 0): 0 = 存在且有权限; EPERM = 存在但无权限(也算活着); ESRCH = 已死。
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .ok()
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.contains(&format!("\"{pid}\""))
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// 进程启动时清账:标着 running 但 pid 已死的,判为 interrupted。
 ///
 /// 这是"UI 从看板升格为常驻服务"必须回答的第一道题 —— 不清账的话,
@@ -167,10 +200,7 @@ pub fn sweep_on_start() {
         if m.status != "running" {
             continue;
         }
-        let alive = m
-            .pid
-            .map(|p| Path::new(&format!("/proc/{p}")).exists())
-            .unwrap_or(false);
+        let alive = m.pid.map(process_alive).unwrap_or(false);
         if alive {
             // 子进程直写日志、自记退出码,所以它**还活着是合法状态** ——
             // UI 重启不该杀它(那是一次正在进行的部署)。挂个看护,
@@ -178,7 +208,7 @@ pub fn sweep_on_start() {
             let id = m.id.clone();
             let pid = m.pid.unwrap();
             tokio::spawn(async move {
-                while Path::new(&format!("/proc/{pid}")).exists() {
+                while process_alive(pid) {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
                 finalize(&id);
@@ -267,33 +297,69 @@ pub fn spawn(
             .iter()
             .map(|a| a.replace("__JOBDIR__", &dir.display().to_string()))
             .collect();
-        let shline = format!(
-            "exec >>{log} 2>&1; {exe} {args}; c=$?; echo $c > {dir}/exit_code; exit $c",
-            log = shq(&log_path(&jid).display().to_string()),
-            exe = shq(&exe.display().to_string()),
-            args = args.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" "),
-            dir = shq(&dir.display().to_string()),
-        );
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg(&shline)
-            .env("CRATER_LOG", "info")
-            // 结构化事件流(NDJSON)→ job 目录;lint/build 不发事件,文件为空,无碍。
-            .env("CRATER_EVENTS", dir.join("events.ndjson"));
-        // 新会话(进程组长):取消时对整组发信号,sh 与真正的 CLI 一起收到。
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => return fail(&mut meta, format!("spawn failed: {e}")),
+        #[cfg(unix)]
+        let mut child = {
+            let shline = format!(
+                "exec >>{log} 2>&1; {exe} {args}; c=$?; echo $c > {dir}/exit_code; exit $c",
+                log = shq(&log_path(&jid).display().to_string()),
+                exe = shq(&exe.display().to_string()),
+                args = args.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" "),
+                dir = shq(&dir.display().to_string()),
+            );
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg(&shline)
+                .env("CRATER_LOG", "info")
+                // 结构化事件流(NDJSON)→ job 目录;lint/build 不发事件,文件为空,无碍。
+                .env("CRATER_EVENTS", dir.join("events.ndjson"));
+            // 新会话(进程组长):取消时对整组发信号,sh 与真正的 CLI 一起收到。
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return fail(&mut meta, format!("spawn failed: {e}")),
+            }
+        };
+        #[cfg(not(unix))]
+        let mut child = {
+            let log_file = match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path(&jid))
+            {
+                Ok(f) => f,
+                Err(e) => return fail(&mut meta, format!("open log failed: {e}")),
+            };
+            let stderr_file = match log_file.try_clone() {
+                Ok(f) => f,
+                Err(e) => return fail(&mut meta, format!("clone log handle failed: {e}")),
+            };
+            let mut cmd = tokio::process::Command::new(&exe);
+            cmd.args(&args)
+                .env("CRATER_LOG", "info")
+                .env("CRATER_EVENTS", dir.join("events.ndjson"))
+                .stdout(std::process::Stdio::from(log_file))
+                .stderr(std::process::Stdio::from(stderr_file));
+            match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return fail(&mut meta, format!("spawn failed: {e}")),
+            }
         };
         meta.pid = child.id();
         write_meta(&meta);
-        let _ = child.wait().await;
+        let status = child.wait().await;
+        #[cfg(not(unix))]
+        if let Ok(st) = status {
+            if let Some(code) = st.code() {
+                let _ = std::fs::write(dir.join("exit_code"), format!("{code}\n"));
+            }
+        }
+        #[cfg(unix)]
+        let _ = status;
         finalize(&jid);
     });
     id
@@ -343,6 +409,7 @@ fn finalize(id: &str) {
 }
 
 /// shell 单引号转义(与引擎侧 sh() 同法)。
+#[cfg(unix)]
 fn shq(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -534,9 +601,18 @@ pub async fn cancel(AxPath(id): AxPath<String>) -> Response {
         return err(StatusCode::CONFLICT, format!("job 已是 {}", m.status));
     }
     if let Some(pid) = m.pid {
-        // 负 pid = 对整个进程组:外层 sh 与真正的 CLI 一起收到。
-        // SIGTERM 而非 KILL —— 部署工具被 KILL 留下的半成品比多等几秒贵得多。
-        unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+        #[cfg(unix)]
+        {
+            // 负 pid = 对整个进程组:外层 sh 与真正的 CLI 一起收到。
+            // SIGTERM 而非 KILL —— 部署工具被 KILL 留下的半成品比多等几秒贵得多。
+            unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .status();
+        }
     }
     m.status = "canceled".into();
     m.finished = Some(now());
@@ -608,14 +684,21 @@ pub async fn jobs_fragment() -> Html<String> {
 }
 
 fn fmt_ts(secs: u64) -> String {
-    // 不引时区库:UI 与目标机同在运维语境,本机 date 语义足够。
-    let out = std::process::Command::new("date")
-        .args(["-d", &format!("@{secs}"), "+%m-%d %H:%M:%S"])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => secs.to_string(),
-    }
+    // 纯 Rust UTC 格式化(Howard Hinnant civil-from-days),零依赖且跨平台一致。
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{month:02}-{day:02} {hh:02}:{mm:02}:{ss:02}")
 }
 
 /// `GET /api/job2/{id}/events?after=<字节>` —— 结构化事件的游标轮询。

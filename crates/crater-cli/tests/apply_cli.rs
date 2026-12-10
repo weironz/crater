@@ -1,7 +1,7 @@
 //! `crater apply -f <blueprint>` 走新 IR 管线的端到端契约。
 //!
-//! 用真实文件系统当目标:先 apply、再复查磁盘、再重跑验幂等 —— 这三步是
-//! 「对账引擎」最基本的承诺,单测替代不了。
+//! 用真实 POSIX 文件系统当目标(LocalCtx),所以仅在 Unix 目标上运行。
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

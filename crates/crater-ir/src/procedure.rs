@@ -264,14 +264,24 @@ fn run_member(
             Some(v) => base.with_item(v),
             None => base.clone(),
         };
-        let resolved = scope
-            .resolve_args(&step.args)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let resolved = scope.resolve_args(&step.args).map_err(|e| {
+            if step.no_log {
+                anyhow::anyhow!("参数求值失败(输出已按 no_log 脱敏)")
+            } else {
+                anyhow::anyhow!("{e}")
+            }
+        })?;
         let ctx = targets.ctx(member)?;
 
         // 与资源同一套五动词:先 observe 再 diff —— 有 `check:` 的步骤因此天然幂等,
         // 重跑一支舞不会把已经做过的事再做一遍。
-        let observed = rt.observe(ctx, &resolved)?;
+        let observed = rt.observe(ctx, &resolved).map_err(|e| {
+            if step.no_log {
+                anyhow::anyhow!("观察失败(输出已按 no_log 脱敏)")
+            } else {
+                e
+            }
+        })?;
         let change = rt.diff(&DiffInput {
             args: &resolved,
             observed: &observed,
@@ -292,6 +302,9 @@ fn run_member(
         let ctx = targets.ctx(member)?;
         let (code, out) = ctx.probe(cmd)?;
         if code != 0 {
+            if step.no_log {
+                bail!("导出 fact `{fact}` 失败(exit {code}, 输出已按 no_log 脱敏)");
+            }
             bail!("导出 fact `{fact}` 失败(exit {code}):{cmd}\n{}", out.trim());
         }
         bag.facts.insert(fact.clone(), out.trim().to_string());
@@ -384,6 +397,11 @@ fn attempt(
         }
     }
     let err = last.unwrap_or_else(|| anyhow::anyhow!("未知失败"));
+    let err = if step.no_log {
+        anyhow::anyhow!("执行失败(输出已按 no_log 脱敏)")
+    } else {
+        err
+    };
     if step.strategy.ignore_errors {
         // 声明了容错就继续,但**必须留痕** —— 静默吞掉失败是运维工具的大忌。
         eprintln!("  warn {}: {err}(ignore_errors)", step.id);

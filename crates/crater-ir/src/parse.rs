@@ -22,10 +22,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// 资源条目允许的步骤关键字(其余 key 视为模块名)。
-const RESOURCE_KEYWORDS: &[&str] = &["id", "name", "target", "when", "each", "deps"];
+const RESOURCE_KEYWORDS: &[&str] = &["id", "name", "target", "when", "each", "deps", "no_log"];
 /// procedure 步骤额外允许的关键字。
 const STEP_KEYWORDS: &[&str] = &[
-    "id", "name", "target", "when", "each", "deps", "exports", "strategy",
+    "id", "name", "target", "when", "each", "deps", "exports", "strategy", "no_log",
 ];
 
 pub fn blueprint_from_str(text: &str) -> Result<Blueprint> {
@@ -484,6 +484,7 @@ struct Common {
     when: Option<CelExpr>,
     each: Option<Each>,
     deps: Vec<String>,
+    no_log: bool,
 }
 
 fn parse_common(kw: &BTreeMap<String, &Y>, cast: &Cast) -> Result<Common> {
@@ -518,6 +519,12 @@ fn parse_common(kw: &BTreeMap<String, &Y>, cast: &Cast) -> Result<Common> {
         .and_then(|v| v.as_sequence())
         .map(|s| s.iter().map(scalar_to_string).collect())
         .unwrap_or_default();
+    let no_log = match kw.get("no_log") {
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| Error::parse("`no_log:` 应是布尔值(true / false)"))?,
+        None => false,
+    };
     Ok(Common {
         id,
         name,
@@ -525,6 +532,7 @@ fn parse_common(kw: &BTreeMap<String, &Y>, cast: &Cast) -> Result<Common> {
         when,
         each,
         deps,
+        no_log,
     })
 }
 
@@ -558,6 +566,7 @@ fn parse_resources(v: Option<&Y>, cast: &Cast) -> Result<Vec<ResourceDecl>> {
             when: c.when,
             each: c.each,
             deps: c.deps,
+            no_log: c.no_log,
             line: Some(i),
         });
     }
@@ -660,6 +669,7 @@ fn parse_steps(v: Option<&Y>, proc_name: &str, cast: &Cast) -> Result<Vec<Step>>
             each: c.each,
             exports,
             strategy,
+            no_log: c.no_log,
             line: Some(i),
         });
     }

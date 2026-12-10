@@ -179,6 +179,10 @@ fn meta_fields() -> Vec<(String, Value)> {
                                                     "ignore_errors": { "type": "boolean" } } }),
         ),
         (
+            "no_log".into(),
+            json!({ "type": "boolean", "description": "脱敏开关:不在计划差异、错误详情或事件流中输出敏感内容" }),
+        ),
+        (
             "timeout".into(),
             json!({ "type": ["string", "integer"], "description": "探针位:超时" }),
         ),

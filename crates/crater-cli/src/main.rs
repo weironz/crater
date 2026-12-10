@@ -67,10 +67,10 @@ use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand};
 use tracing::info;
 
-use target::TargetOpts;
+use target::{SshConnOpts, TargetOpts};
 
 use crate::blueprint::StackMode;
-use crater_core::executor::{Executor, SshExecutor};
+use crater_core::executor::{sh_quote, Executor};
 use crater_core::store::ImageStore;
 
 /// 顶层命令清单,按用途分组。
@@ -119,8 +119,9 @@ const COMMAND_GROUPS: &str = "\
 
   运维与排查
     ui           浏览器看板:部署状态、历史、Verify/Heal
-    run          在目标机上跑一条临时命令
-    cp           往目标机拷一个文件(分块 base64,不需要 scp)
+    run          在目标机上跑一条临时命令(支持 sudo 提权与异步轮询)
+    cp           往目标机流式推送文件(基于 SFTP,支持大体积离线包)
+    fetch        从目标机流式拉回文件(基于 SFTP,支持大体积备份与校验)
     doctor       按内置离线规则诊断失败日志
 
   crater 自己
@@ -693,14 +694,28 @@ enum Cmd {
         host: Option<String>,
         #[arg(long, default_value = "root")]
         user: String,
-        #[arg(long)]
+        #[arg(long, env = "CRATER_SSH_PASSWORD")]
         password: Option<String>,
+        #[arg(long, value_name = "FILE")]
+        key: Option<PathBuf>,
         #[arg(long, default_value_t = 22)]
         port: u16,
+        #[arg(long, env = "CRATER_KNOWN_HOSTS", value_name = "FILE")]
+        known_hosts: Option<PathBuf>,
+        #[arg(long)]
+        strict_host_key: bool,
+        #[arg(long = "become")]
+        become_root: bool,
+        #[arg(long, default_value = "root", value_name = "USER")]
+        become_user: String,
+        #[arg(long, env = "CRATER_BECOME_PASSWORD", value_name = "PASS")]
+        become_password: Option<String>,
     },
     /// 在目标机上跑一条临时命令
     ///
     /// `ansible -m shell` 那种用法:不写蓝图,直接在一台机器上执行一条命令。
+    /// 支持 `--become` 安全提权、`--strict-host-key` 严格公钥校验、
+    /// `--async-timeout`/`--poll` 超长任务防断连,以及 `--no-log` 输出脱敏。
     ///
     /// **它不进对账**:临时命令改出来的东西,`verify` 不知道、`destroy` 收不
     /// 回来。要留下的改动请写进蓝图。
@@ -709,49 +724,76 @@ enum Cmd {
         after_help = "\
 用法示例:
   crater run --host 10.0.0.5 --password *** -- systemctl status docker
+  crater run --host 10.0.0.5 --user ubuntu --key ~/.ssh/id_ed25519 --become --async-timeout 10800 --poll 10 -- python3 /opt/maintenance.py
 "
     )]
     Run {
+        #[command(flatten)]
+        conn: SshConnOpts,
+        /// 超长任务异步超时(秒):>0 时在远端后台脱离 SSH 运行并周期轮询防断连
+        #[arg(long = "async-timeout", alias = "async", value_name = "SECS")]
+        async_timeout: Option<u64>,
+        /// 异步模式下的轮询间隔(秒,默认 10)
+        #[arg(long, default_value_t = 10, value_name = "SECS")]
+        poll: u64,
+        /// 脱敏输出:不把远端 stdout/stderr 打印到终端
         #[arg(long)]
-        host: String,
-        #[arg(long, default_value = "root")]
-        user: String,
-        #[arg(long)]
-        password: Option<String>,
-        #[arg(long, default_value_t = 22)]
-        port: u16,
+        no_log: bool,
         #[arg(trailing_var_arg = true, required = true)]
         cmd: Vec<String>,
     },
-    /// 往目标机拷一个文件
+    /// 往目标机流式推送一个文件
     ///
-    /// 分块 base64 走 SSH —— 目标机上**不需要** scp/sftp,这也是 crater 敢说
-    /// "目标机零安装"的一部分。
+    /// 基于纯 Rust `russh-sftp` 流式传输(256 KiB 恒定内存、原子临时文件重命名),
+    /// 适用于数百 MB～GB 离线镜像包;目标无 SFTP 子系统时自动回退流式 SSH 通道。
     #[command(
         verbatim_doc_comment,
         after_help = "\
 用法示例:
   crater cp --host 10.0.0.5 --password *** --src ./app.conf --dst /etc/app.conf --chmod 0644
+  crater cp --host 10.0.0.5 --user ubuntu --key ~/.ssh/id_ed25519 --become --src ./images.tar.gz --dst /var/tmp/images.tar.gz --chmod 0600
 "
     )]
     Cp {
-        #[arg(long)]
-        host: String,
-        #[arg(long, default_value = "root")]
-        user: String,
-        #[arg(long)]
-        password: Option<String>,
-        #[arg(long, default_value_t = 22)]
-        port: u16,
+        #[command(flatten)]
+        conn: SshConnOpts,
         /// Local source file.
         #[arg(long)]
         src: PathBuf,
         /// Remote destination path.
         #[arg(long)]
         dst: String,
-        /// chmod the remote file (e.g. 755) after upload.
+        /// chmod the remote file (e.g. 0600 / 0755) after upload.
         #[arg(long)]
         chmod: Option<String>,
+    },
+    /// 从目标机流式拉回一个文件
+    ///
+    /// 基于纯 Rust `russh-sftp` 流式拉取(256 KiB 恒定内存、本地原子重命名),
+    /// 适用于拉回 `result.json` 与数百 MB～GB 的备份归档;默认自动校验远端与本地 sha256。
+    #[command(
+        verbatim_doc_comment,
+        after_help = "\
+用法示例:
+  crater fetch --host 10.0.0.5 --password *** --src /var/backups/db.sql.gz --dst ./db.sql.gz
+  crater fetch --host 10.0.0.5 --user ubuntu --key ~/.ssh/id_ed25519 --become --src /root/result.json --dst ./result.json --chmod 0600
+"
+    )]
+    Fetch {
+        #[command(flatten)]
+        conn: SshConnOpts,
+        /// Remote source file path.
+        #[arg(long)]
+        src: String,
+        /// Local destination file path.
+        #[arg(long)]
+        dst: PathBuf,
+        /// chmod the local file on Unix (e.g. 0600) after download.
+        #[arg(long)]
+        chmod: Option<String>,
+        /// Skip sha256 verification after download.
+        #[arg(long)]
+        no_verify: bool,
     },
     /// 把 crater 自己换成最新版 —— 与 `scripts/install.sh` 同一套规矩
     /// (取 musl 静态包、核对 SHA256SUMS、原子替换)。
@@ -1251,8 +1293,29 @@ async fn from_repo(
     .await
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Windows defaults to a 1 MiB main-thread stack, which can overflow in
+    // debug builds for the full clap + async subcommand dispatcher. Run on an
+    // 8 MiB thread (matching Linux/macOS defaults) so all platforms behave identically.
+    let handle = std::thread::Builder::new()
+        .name("crater-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
+                .build()
+                .map_err(anyhow::Error::from)?
+                .block_on(run_main())
+        })
+        .map_err(|e| anyhow::anyhow!("spawn main thread: {e}"))?;
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn run_main() -> Result<()> {
     // ANSI only on a real terminal — keeps redirected/piped output and the
     // agent's SSH-forwarded output free of escape codes.
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stdout());
@@ -1379,14 +1442,18 @@ async fn main() -> Result<()> {
         }
         Cmd::Save { reference, output } => pkg::save(&reference, &output),
         Cmd::Cp {
-            host,
-            user,
-            password,
-            port,
+            conn,
             src,
             dst,
             chmod,
-        } => push_file(&host, &user, password, port, &src, &dst, chmod).await,
+        } => push_file(&conn, &src, &dst, chmod).await,
+        Cmd::Fetch {
+            conn,
+            src,
+            dst,
+            chmod,
+            no_verify,
+        } => fetch_file_cmd(&conn, &src, &dst, chmod, !no_verify).await,
         Cmd::Update { version, check } => update::run(version, check).await,
         Cmd::Images => images::list_images().await,
         Cmd::Tags { reference } => pkg::tags(&reference).await,
@@ -1595,70 +1662,136 @@ async fn main() -> Result<()> {
             host,
             user,
             password,
+            key,
             port,
-        } => doctor(file, host, &user, password, port).await,
+            known_hosts,
+            strict_host_key,
+            become_root,
+            become_user,
+            become_password,
+        } => {
+            let ssh = host.map(|h| SshConnOpts {
+                host: h,
+                user,
+                password,
+                key,
+                port,
+                known_hosts,
+                strict_host_key,
+                become_root,
+                become_user,
+                become_password,
+                become_password_file: None,
+            });
+            doctor(file, ssh).await
+        }
         Cmd::Run {
-            host,
-            user,
-            password,
-            port,
+            conn,
+            async_timeout,
+            poll,
+            no_log,
             cmd,
-        } => run_adhoc(&host, &user, password, port, &cmd.join(" ")).await,
+        } => run_adhoc(&conn, &cmd.join(" "), async_timeout, poll, no_log).await,
     }
 }
 
 async fn run_adhoc(
-    host: &str,
-    user: &str,
-    password: Option<String>,
-    port: u16,
+    conn: &SshConnOpts,
     cmd: &str,
+    async_timeout: Option<u64>,
+    poll_secs: u64,
+    no_log: bool,
 ) -> Result<()> {
-    let pw = password
-        .or_else(|| std::env::var("CRATER_SSH_PASSWORD").ok())
-        .ok_or_else(|| anyhow!("--password (or CRATER_SSH_PASSWORD) required"))?;
-    let exec = SshExecutor::connect(host, port, user, &pw).await?;
-    let out = exec.run(cmd).await?;
-    print!("{}", out.stdout);
-    if !out.stderr.trim().is_empty() {
-        eprintln!("--- stderr ---\n{}", out.stderr);
+    let exec = conn.connect().await?;
+    let out = match async_timeout {
+        Some(t) if t > 0 => exec.run_async(cmd, t, poll_secs).await?,
+        _ => exec.run(cmd).await?,
+    };
+    if no_log {
+        println!("(output redacted: --no-log)");
+    } else {
+        print!("{}", out.stdout);
+        if !out.stderr.trim().is_empty() {
+            eprintln!("--- stderr ---\n{}", out.stderr);
+        }
     }
     println!("--- exit {} ---", out.code);
     std::process::exit(if out.ok() { 0 } else { out.code });
 }
 
-async fn push_file(
-    host: &str,
-    user: &str,
-    password: Option<String>,
-    port: u16,
-    src: &Path,
-    dst: &str,
-    chmod: Option<String>,
-) -> Result<()> {
-    let pw = password
-        .or_else(|| std::env::var("CRATER_SSH_PASSWORD").ok())
-        .ok_or_else(|| anyhow!("--password (or CRATER_SSH_PASSWORD) required"))?;
-    let data = std::fs::read(src).map_err(|e| anyhow!("read {}: {e}", src.display()))?;
+async fn push_file(conn: &SshConnOpts, src: &Path, dst: &str, chmod: Option<String>) -> Result<()> {
+    let meta = std::fs::metadata(src).map_err(|e| anyhow!("stat {}: {e}", src.display()))?;
     println!(
-        "Pushing {} ({} bytes) -> {user}@{host}:{dst} ...",
+        "Pushing {} ({} bytes) -> {}@{}:{dst} ...",
         src.display(),
-        data.len()
+        meta.len(),
+        conn.user,
+        conn.host
     );
-    let exec = SshExecutor::connect(host, port, user, &pw).await?;
-    exec.write_file(dst, &data).await?;
+    let exec = conn.connect().await?;
+    exec.put_file(src, dst).await?;
     if let Some(mode) = chmod {
-        let out = exec.run(&format!("chmod {mode} '{dst}'")).await?;
+        let out = exec
+            .run(&format!("chmod {} {}", sh_quote(&mode), sh_quote(dst)))
+            .await?;
         if !out.ok() {
             anyhow::bail!("chmod {mode} {dst} failed: {}", out.stderr.trim());
         }
     }
-    // Confirm via sha256 on the remote side.
     let out = exec
-        .run(&format!("sha256sum '{dst}' | cut -d' ' -f1"))
+        .run(&format!("sha256sum {} | cut -d' ' -f1", sh_quote(dst)))
         .await?;
-    println!("remote sha256: {}", out.stdout.trim());
-    println!("local  sha256: {}", crater_core::bundle::sha256_hex(&data));
+    let remote_sha = out.stdout.trim();
+    let local_sha = crater_core::bundle::sha256_file(src)?;
+    println!("remote sha256: {remote_sha}");
+    println!("local  sha256: {local_sha}");
+    if out.ok() && !remote_sha.is_empty() && remote_sha != local_sha {
+        anyhow::bail!("checksum mismatch after upload: remote={remote_sha}, local={local_sha}");
+    }
+    println!("Done.");
+    Ok(())
+}
+
+async fn fetch_file_cmd(
+    conn: &SshConnOpts,
+    src: &str,
+    dst: &Path,
+    chmod: Option<String>,
+    verify: bool,
+) -> Result<()> {
+    println!(
+        "Fetching {}@{}:{src} -> {} ...",
+        conn.user,
+        conn.host,
+        dst.display()
+    );
+    let exec = conn.connect().await?;
+    exec.fetch_file(src, dst).await?;
+    #[cfg(unix)]
+    if let Some(mode) = chmod {
+        use std::os::unix::fs::PermissionsExt;
+        let parsed = u32::from_str_radix(mode.trim_start_matches("0o"), 8)
+            .map_err(|e| anyhow!("invalid --chmod `{mode}`: {e}"))?;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(parsed))?;
+    }
+    #[cfg(not(unix))]
+    let _ = chmod;
+
+    if verify {
+        let out = exec
+            .run(&format!("sha256sum {} | cut -d' ' -f1", sh_quote(src)))
+            .await?;
+        let remote_sha = out.stdout.trim();
+        let local_sha = crater_core::bundle::sha256_file(dst)?;
+        println!("remote sha256: {remote_sha}");
+        println!("local  sha256: {local_sha}");
+        if out.ok() && !remote_sha.is_empty() && remote_sha != local_sha {
+            let _ = std::fs::remove_file(dst);
+            anyhow::bail!(
+                "checksum mismatch after fetch: remote={remote_sha}, local={local_sha} (removed corrupted file)"
+            );
+        }
+    }
     println!("Done.");
     Ok(())
 }
@@ -1706,24 +1839,14 @@ fn known_systemd_units(dir: &Path) -> Vec<String> {
     out
 }
 
-async fn doctor(
-    file: Option<PathBuf>,
-    host: Option<String>,
-    user: &str,
-    password: Option<String>,
-    port: u16,
-) -> Result<()> {
+async fn doctor(file: Option<PathBuf>, ssh: Option<SshConnOpts>) -> Result<()> {
     use crater_core::diagnose;
 
     // Gather the text to analyze: a local file, or collected from a host.
     let text = if let Some(f) = &file {
         std::fs::read_to_string(f).map_err(|e| anyhow!("read {}: {e}", f.display()))?
-    } else if let Some(h) = &host {
-        let pw = password
-            .clone()
-            .or_else(|| std::env::var("CRATER_SSH_PASSWORD").ok())
-            .ok_or_else(|| anyhow!("--password required for --host"))?;
-        let exec = SshExecutor::connect(h, port, user, &pw).await?;
+    } else if let Some(conn) = ssh {
+        let exec = conn.connect().await?;
         // Collect failure signals. Per-unit journals are derived from component
         // data (no hardcoded service names); the rest is product-agnostic.
         let mut probe = String::new();

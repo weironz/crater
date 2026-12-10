@@ -5,6 +5,7 @@
 //! (Rust / blueprint types / WASM / 协议桥)履行同一个 trait。
 
 pub mod copy;
+pub mod fetch;
 pub mod file;
 pub mod host;
 pub mod paths;
@@ -20,6 +21,7 @@ pub fn get(name: &str) -> Option<&'static dyn ResourceType> {
         // 文件与内容
         "file" => Some(&file::File),
         "copy" => Some(&copy::Copy),
+        "fetch" => Some(&fetch::Fetch),
         "template" => Some(&paths::Template),
         "lineinfile" => Some(&paths::LineInFile),
         "unarchive" => Some(&paths::Unarchive),

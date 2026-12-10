@@ -27,7 +27,7 @@ const REPO: &str = "weironz/crater";
 /// `crater update [--version vX.Y.Z] [--check]`
 pub async fn run(version: Option<String>, check_only: bool) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
-    let target = musl_target()?;
+    let target = release_target()?;
 
     let want = match version {
         Some(v) => v,
@@ -79,16 +79,35 @@ pub async fn run(version: Option<String>, check_only: bool) -> Result<()> {
 
     let new_bin = extract(&bytes)?;
 
-    // 先写兄弟文件再 rename。Linux 允许替换**正在运行**的可执行文件(inode
-    // 还被进程持有),所以这条在自更新场景下成立;而直接覆盖会撞 ETXTBSY。
-    let tmp = dir.join(".crater.update");
+    // 先写兄弟文件再替换。
+    // Linux/macOS 允许 rename 覆盖正在运行的可执行文件;Windows 不允许直接
+    // 覆盖运行中的 .exe,但允许先把运行中的 .exe 改名成 .old,再把新文件改名就位。
+    let tmp = dir.join(if cfg!(windows) {
+        ".crater.update.exe"
+    } else {
+        ".crater.update"
+    });
     std::fs::write(&tmp, &new_bin)
-        .with_context(|| format!("写不了 {}(需要 sudo?)", tmp.display()))?;
+        .with_context(|| format!("写不了 {}(需要管理员/sudo 权限?)", tmp.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
+    #[cfg(windows)]
+    {
+        let backup = exe.with_extension("exe.old");
+        let _ = std::fs::remove_file(&backup);
+        std::fs::rename(&exe, &backup)
+            .with_context(|| format!("备份旧可执行文件 {} 失败", exe.display()))?;
+        if let Err(e) = std::fs::rename(&tmp, &exe) {
+            let _ = std::fs::rename(&backup, &exe);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(anyhow::Error::from(e))
+                .with_context(|| format!("替换 {} 失败", exe.display()));
+        }
+    }
+    #[cfg(not(windows))]
     if let Err(e) = std::fs::rename(&tmp, &exe) {
         let _ = std::fs::remove_file(&tmp);
         return Err(anyhow::Error::from(e))
@@ -105,16 +124,17 @@ pub async fn run(version: Option<String>, check_only: bool) -> Result<()> {
     Ok(())
 }
 
-/// 本机对应哪个发布产物。只发 musl:一份二进制在 glibc 与 musl 上都能跑。
-fn musl_target() -> Result<&'static str> {
-    if !cfg!(target_os = "linux") {
-        bail!("`crater update` 目前只支持 Linux —— 别的平台请从源码构建");
+/// 本机对应哪个发布产物:Linux (musl 静态)、macOS (darwin)、Windows (msvc)。
+fn release_target() -> Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-musl"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-musl"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
+        ("windows", "aarch64") => Ok("aarch64-pc-windows-msvc"),
+        (os, arch) => bail!("暂不支持 {os}/{arch} 预编译包 —— 请从源码构建"),
     }
-    Ok(match std::env::consts::ARCH {
-        "x86_64" => "x86_64-unknown-linux-musl",
-        "aarch64" => "aarch64-unknown-linux-musl",
-        other => bail!("不支持的架构 {other}(有 x86_64 与 aarch64)"),
-    })
 }
 
 async fn latest_tag() -> Result<String> {
@@ -136,15 +156,24 @@ async fn fetch(url: &str) -> Result<Vec<u8>> {
         .with_context(|| format!("下载失败:{url}"))
 }
 
-/// 从 tar.gz 里取出 `crater` 那个成员。
+/// 从 tar.gz 里取出 `crater` 或 `crater.exe` 那个成员。
 fn extract(gz: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read;
+    let want = if cfg!(windows) {
+        "crater.exe"
+    } else {
+        "crater"
+    };
     let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(gz));
     for e in ar.entries().context("解包失败")? {
         let mut e = e?;
         let is_bin = e
             .path()
-            .map(|p| p.file_name().map(|n| n == "crater").unwrap_or(false))
+            .map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == want || n == "crater" || n == "crater.exe")
+            })
             .unwrap_or(false);
         if is_bin {
             let mut buf = Vec::new();

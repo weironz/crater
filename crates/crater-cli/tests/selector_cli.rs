@@ -2,6 +2,7 @@
 //!
 //! 修复前它被**完全忽略**:写 `on: role.controlplane` 的资源会在每一台机器上跑。
 //! 声明了却静默不生效,比不支持更危险 —— 这些测试守住它真的在过滤。
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

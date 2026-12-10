@@ -33,6 +33,14 @@ pub struct Inventory {
     /// deployment machines.
     #[serde(default)]
     pub platform: Option<Platform>,
+    /// Optional fleet-wide `known_hosts` file path inherited by hosts that do not
+    /// set their own `known_hosts`.
+    #[serde(default)]
+    pub known_hosts: Option<PathBuf>,
+    /// Optional fleet-wide strict host-key verification flag (refuse unknown
+    /// hosts instead of TOFU) inherited by hosts that do not override it.
+    #[serde(default)]
+    pub strict_host_key: Option<bool>,
     /// Global vars (D-082): lowest-precedence environment values, applied to every
     /// host. Override task `params` defaults at apply time (vip/subnet/…).
     #[serde(default)]
@@ -165,10 +173,19 @@ impl Inventory {
     }
 
     /// Prepare a freshly-loaded inventory for use: derive roles from groups, then
-    /// merge the three var levels into each host. Call once after parsing.
+    /// merge the three var levels and SSH policy defaults into each host.
+    /// Call once after parsing.
     pub fn resolve(&mut self) {
         self.derive_roles();
         self.resolve_host_vars();
+        for host in &mut self.hosts {
+            if host.known_hosts.is_none() {
+                host.known_hosts = self.known_hosts.clone();
+            }
+            if host.strict_host_key.is_none() {
+                host.strict_host_key = self.strict_host_key;
+            }
+        }
     }
 }
 
@@ -194,6 +211,27 @@ pub struct Host {
     /// SSH private-key file path. Takes precedence over `password` when set.
     #[serde(default)]
     pub key: Option<PathBuf>,
+    /// Run remote commands via `sudo` (privilege escalation for non-root SSH users).
+    #[serde(default, rename = "become")]
+    pub become_root: bool,
+    /// Target user for `become` (defaults to `root`).
+    #[serde(default)]
+    pub become_user: Option<String>,
+    /// Password for `sudo` when `become: true`. Supports `${env:VAR}` and is never
+    /// logged or placed in command-line arguments.
+    #[serde(default)]
+    pub become_password: Option<String>,
+    /// Read the `sudo` password from a local file (mutually exclusive with
+    /// `become_password`).
+    #[serde(default)]
+    pub become_password_file: Option<PathBuf>,
+    /// Explicit `known_hosts` file path for verifying this host's SSH key.
+    #[serde(default)]
+    pub known_hosts: Option<PathBuf>,
+    /// When true, enforce strict host-key verification (refuse unknown hosts
+    /// instead of TOFU).
+    #[serde(default)]
+    pub strict_host_key: Option<bool>,
     #[serde(default)]
     pub roles: Vec<String>,
     /// Host vars (D-082): highest-precedence environment values for this host.
@@ -214,6 +252,12 @@ impl Host {
             password: None,
             password_file: None,
             key: None,
+            become_root: false,
+            become_user: None,
+            become_password: None,
+            become_password_file: None,
+            known_hosts: None,
+            strict_host_key: None,
             roles: Vec::new(),
             vars: BTreeMap::new(),
         }

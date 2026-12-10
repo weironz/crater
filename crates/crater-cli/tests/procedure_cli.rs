@@ -2,6 +2,7 @@
 //!
 //! 它与逐台 converge 的根本区别在于跨主机:首台产出的 fact 要能流到其余台。
 //! 这是 D-106「状态/过程分离」能否成立的判据。
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

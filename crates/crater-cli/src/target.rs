@@ -36,6 +36,24 @@ pub(crate) struct TargetOpts {
     /// SSH 端口
     #[arg(long, default_value_t = 22)]
     pub(crate) port: u16,
+    /// 指定预验证的 SSH `known_hosts` 文件(也可通过 `CRATER_KNOWN_HOSTS` 设置)
+    #[arg(long, env = "CRATER_KNOWN_HOSTS", value_name = "FILE")]
+    pub(crate) known_hosts: Option<PathBuf>,
+    /// 严格校验 SSH 主机公钥:未知主机直接拒绝(不自动 TOFU 写入 known_hosts)
+    #[arg(long)]
+    pub(crate) strict_host_key: bool,
+    /// 使用 `sudo` 提权执行远程命令(适用于非 root SSH 账号)
+    #[arg(long = "become")]
+    pub(crate) become_root: bool,
+    /// `sudo` 提权目标用户(默认 root)
+    #[arg(long, default_value = "root", value_name = "USER")]
+    pub(crate) become_user: String,
+    /// `sudo` 提权密码(也可通过 `CRATER_BECOME_PASSWORD` 传入;绝不写入日志或命令行参数)
+    #[arg(long, env = "CRATER_BECOME_PASSWORD", value_name = "PASS")]
+    pub(crate) become_password: Option<String>,
+    /// 从本地文件读取 `sudo` 提权密码(与 `--become-password` 二选一)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) become_password_file: Option<PathBuf>,
     /// 离线闭包(`crater build -f <蓝图> -o closure.tar` 烤出来的)。物料从这
     /// 份预取好的字节推过去,目标机不下载任何东西 —— 气隙机群必须给它
     #[arg(long, value_name = "FILE")]
@@ -65,6 +83,77 @@ pub(crate) struct TargetOpts {
     /// 不给则一次过全部(现有行为)。
     #[arg(long, value_name = "N|N%")]
     pub(crate) serial: Option<String>,
+}
+
+/// Single-host SSH connection + privilege flags shared by ad-hoc commands
+/// (`crater run`, `crater cp`, `crater fetch`).
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct SshConnOpts {
+    /// 目标机地址
+    #[arg(long)]
+    pub(crate) host: String,
+    /// SSH 用户
+    #[arg(long, default_value = "root")]
+    pub(crate) user: String,
+    /// SSH 密码(也可通过 `CRATER_SSH_PASSWORD` 传入;与 `--key` 二选一)
+    #[arg(long, env = "CRATER_SSH_PASSWORD")]
+    pub(crate) password: Option<String>,
+    /// SSH 私钥文件(`--password` 的替代)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) key: Option<PathBuf>,
+    /// SSH 端口
+    #[arg(long, default_value_t = 22)]
+    pub(crate) port: u16,
+    /// 指定预验证的 SSH `known_hosts` 文件(也可通过 `CRATER_KNOWN_HOSTS` 设置)
+    #[arg(long, env = "CRATER_KNOWN_HOSTS", value_name = "FILE")]
+    pub(crate) known_hosts: Option<PathBuf>,
+    /// 严格校验 SSH 主机公钥:未知主机直接拒绝(不自动 TOFU 写入 known_hosts)
+    #[arg(long)]
+    pub(crate) strict_host_key: bool,
+    /// 使用 `sudo` 提权执行远程命令
+    #[arg(long = "become")]
+    pub(crate) become_root: bool,
+    /// `sudo` 提权目标用户(默认 root)
+    #[arg(long, default_value = "root", value_name = "USER")]
+    pub(crate) become_user: String,
+    /// `sudo` 提权密码(也可通过 `CRATER_BECOME_PASSWORD` 传入)
+    #[arg(long, env = "CRATER_BECOME_PASSWORD", value_name = "PASS")]
+    pub(crate) become_password: Option<String>,
+    /// 从本地文件读取 `sudo` 提权密码
+    #[arg(long, value_name = "FILE")]
+    pub(crate) become_password_file: Option<PathBuf>,
+}
+
+impl SshConnOpts {
+    /// Connect an [`SshExecutor`] honoring key/password, strict `known_hosts`,
+    /// `become`, and SSH keepalive.
+    pub(crate) async fn connect(&self) -> Result<SshExecutor> {
+        let mut host = crater_core::spec::Host {
+            name: self.host.clone(),
+            address: self.host.clone(),
+            user: self.user.clone(),
+            port: self.port,
+            password: self.password.clone(),
+            password_file: None,
+            key: self.key.clone(),
+            become_root: self.become_root,
+            become_user: Some(self.become_user.clone()),
+            become_password: self.become_password.clone(),
+            become_password_file: self.become_password_file.clone(),
+            known_hosts: self.known_hosts.clone(),
+            strict_host_key: if self.strict_host_key {
+                Some(true)
+            } else {
+                None
+            },
+            roles: vec![],
+            vars: BTreeMap::new(),
+        };
+        let mut list = vec![host];
+        resolve_secrets(&mut list)?;
+        host = list.remove(0);
+        connect_ssh_host(&host).await
+    }
 }
 
 /// 执行顺序策略。
@@ -150,14 +239,38 @@ impl TargetOpts {
     /// 注释留在了原地(D-152)。**文档注释比代码更容易在搬家时掉队,因为
     /// 编译器不检查它**;掉队之后它比没有更糟:读的人会拿它当真。
     pub(crate) fn hosts(&self) -> Result<Vec<crater_core::spec::Host>> {
-        target_hosts(
+        let mut hosts = target_hosts(
             self.inventory.as_deref(),
             self.host.clone(),
             &self.user,
             self.password.clone(),
             self.key.clone(),
             self.port,
-        )
+        )?;
+        // CLI flags overlay onto resolved inventory/--host targets.
+        for h in &mut hosts {
+            if self.known_hosts.is_some() {
+                h.known_hosts = self.known_hosts.clone();
+            }
+            if self.strict_host_key {
+                h.strict_host_key = Some(true);
+            }
+            if self.become_root {
+                h.become_root = true;
+            }
+            if self.become_user != "root" || (self.become_root && h.become_user.is_none()) {
+                h.become_user = Some(self.become_user.clone());
+            }
+            if self.become_password.is_some() {
+                h.become_password = self.become_password.clone();
+                h.become_password_file = None;
+            } else if self.become_password_file.is_some() {
+                h.become_password_file = self.become_password_file.clone();
+                h.become_password = None;
+            }
+        }
+        resolve_secrets(&mut hosts)?;
+        Ok(hosts)
     }
 }
 
@@ -243,15 +356,54 @@ pub(crate) fn create_inventory(path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Expand a leading `~` to `$HOME` (std::fs / russh don't do shell expansion),
-/// so an inventory `key: ~/.ssh/id_rsa` or `--key ~/...` works.
+/// Expand a leading `~` to the user home directory (std::fs / russh don't do
+/// shell expansion), so an inventory `key: ~/.ssh/id_rsa` or `--key ~/...`
+/// works on Linux, macOS, and Windows.
 pub(crate) fn expand_tilde(p: &Path) -> PathBuf {
     if let Ok(rest) = p.strip_prefix("~") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
+        if let Some(home) = crater_core::store::user_home_dir() {
+            return home.join(rest);
         }
     }
     p.to_path_buf()
+}
+
+/// Build an [`SshExecutor`] for a remote host with full SSH options (auth,
+/// strict/TOFU `known_hosts`, safe `become`, and keepalive).
+pub(crate) async fn connect_ssh_host(host: &crater_core::spec::Host) -> Result<SshExecutor> {
+    let auth = if let Some(keypath) = &host.key {
+        crater_core::executor::SshAuth::Key {
+            path: expand_tilde(keypath),
+            passphrase: None,
+        }
+    } else if let Some(pw) = host.password.as_deref().filter(|s| !s.is_empty()) {
+        crater_core::executor::SshAuth::Password(pw.to_string())
+    } else {
+        anyhow::bail!("host {} needs --password or --key", host.name)
+    };
+
+    let host_key = crater_core::executor::HostKeyPolicy::from_env_and_opts(
+        host.known_hosts.as_deref().map(expand_tilde),
+        host.strict_host_key.unwrap_or(false),
+    )?;
+    let become_cfg = if host.become_root {
+        Some(crater_core::executor::BecomeConfig {
+            user: host
+                .become_user
+                .clone()
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| "root".to_string()),
+            password: host.become_password.clone().filter(|p| !p.is_empty()),
+        })
+    } else {
+        None
+    };
+    let options = crater_core::executor::SshOptions {
+        host_key,
+        become_cfg,
+        ..crater_core::executor::SshOptions::default()
+    };
+    SshExecutor::connect_with_options(&host.address, host.port, &host.user, &auth, options).await
 }
 
 /// Build an executor for a host: local (dry-run or `@local`), SSH key, or SSH
@@ -263,26 +415,7 @@ pub(crate) async fn connect_executor(
     if !do_apply || host.is_local() {
         return Ok(Box::new(LocalExecutor));
     }
-    if let Some(keypath) = &host.key {
-        return Ok(Box::new(
-            SshExecutor::connect_auth(
-                &host.address,
-                host.port,
-                &host.user,
-                &crater_core::executor::SshAuth::Key {
-                    path: expand_tilde(keypath),
-                    passphrase: None,
-                },
-            )
-            .await?,
-        ));
-    }
-    if let Some(pw) = host.password.as_deref().filter(|s| !s.is_empty()) {
-        return Ok(Box::new(
-            SshExecutor::connect(&host.address, host.port, &host.user, pw).await?,
-        ));
-    }
-    anyhow::bail!("host {} needs --password or --key", host.name)
+    Ok(Box::new(connect_ssh_host(host).await?))
 }
 
 /// `--limit`:在 inventory 里挑一部分**执行目标**(主机名或组名)。
@@ -362,6 +495,26 @@ fn resolve_secrets(hosts: &mut [crater_core::spec::Host]) -> Result<()> {
                 expand_env(&k.to_string_lossy()).with_context(|| format!("主机 {}", h.name))?;
             h.key = Some(PathBuf::from(expanded));
         }
+        if let Some(bpw) = h.become_password.take() {
+            h.become_password = Some(expand_env(&bpw).with_context(|| format!("主机 {}", h.name))?);
+        }
+        if let Some(bpf) = h.become_password_file.take() {
+            let path = expand_tilde(&bpf);
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("主机 {}:读提权口令文件 {}", h.name, path.display()))?;
+            if h.become_password.is_some() {
+                anyhow::bail!(
+                    "主机 {}:become_password 与 become_password_file 同时给了 —— 哪个生效不该靠猜",
+                    h.name
+                );
+            }
+            h.become_password = Some(raw.trim_end_matches(['\n', '\r']).to_string());
+        }
+        if let Some(kh) = h.known_hosts.take() {
+            let expanded =
+                expand_env(&kh.to_string_lossy()).with_context(|| format!("主机 {}", h.name))?;
+            h.known_hosts = Some(PathBuf::from(expanded));
+        }
     }
     Ok(())
 }
@@ -393,7 +546,11 @@ fn expand_env(s: &str) -> Result<String> {
 fn warn_literal_passwords(hosts: &[crater_core::spec::Host], path: &Path) {
     let n = hosts
         .iter()
-        .filter(|h| h.password.is_some() && h.password_file.is_none() && !h.is_local())
+        .filter(|h| {
+            !h.is_local()
+                && ((h.password.is_some() && h.password_file.is_none())
+                    || (h.become_password.is_some() && h.become_password_file.is_none()))
+        })
         .count();
     if n == 0 {
         return;
@@ -473,6 +630,12 @@ pub(crate) fn target_hosts(
                 password: password.clone(),
                 password_file: None, // --host 是命令行直给,没有文件那一层
                 key: key.clone(),
+                become_root: false,
+                become_user: None,
+                become_password: None,
+                become_password_file: None,
+                known_hosts: None,
+                strict_host_key: None,
                 roles: vec![],
                 vars: BTreeMap::new(),
             })
@@ -603,5 +766,74 @@ mod secret_tests {
             ..host()
         }];
         assert!(resolve_secrets(&mut hs).is_err());
+    }
+
+    #[test]
+    fn become_password_file_is_read_and_conflicts_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("sudo_pw");
+        std::fs::write(&f, "sudo-s3cret\r\n").unwrap();
+
+        let mut hs = vec![Host {
+            become_root: true,
+            become_password_file: Some(f.clone()),
+            ..host()
+        }];
+        resolve_secrets(&mut hs).unwrap();
+        assert_eq!(hs[0].become_password.as_deref(), Some("sudo-s3cret"));
+
+        let mut conflict = vec![Host {
+            become_root: true,
+            become_password: Some("inline".into()),
+            become_password_file: Some(f),
+            ..host()
+        }];
+        assert!(resolve_secrets(&mut conflict).is_err());
+    }
+
+    #[test]
+    fn become_password_and_known_hosts_expand_env_vars() {
+        std::env::set_var("CRATER_TEST_BECOME_PW", "root-pass");
+        std::env::set_var("CRATER_TEST_KH_PATH", "/etc/crater/known_hosts");
+        let mut hs = vec![Host {
+            become_root: true,
+            become_password: Some("${env:CRATER_TEST_BECOME_PW}".into()),
+            known_hosts: Some(std::path::PathBuf::from("${env:CRATER_TEST_KH_PATH}")),
+            ..host()
+        }];
+        resolve_secrets(&mut hs).unwrap();
+        assert_eq!(hs[0].become_password.as_deref(), Some("root-pass"));
+        assert_eq!(
+            hs[0].known_hosts.as_deref(),
+            Some(std::path::Path::new("/etc/crater/known_hosts"))
+        );
+    }
+
+    #[test]
+    fn inventory_known_hosts_and_strict_propagate_to_hosts() {
+        let yaml = r#"
+inventory:
+  known_hosts: /etc/ssh/known_hosts
+  strict_host_key: true
+  hosts:
+    - name: prod1
+      address: 192.168.10.225
+      user: ubuntu
+      become: true
+    - name: prod2
+      address: 192.168.10.226
+      user: ubuntu
+      strict_host_key: false
+"#;
+        let mut spec: crater_core::spec::CraterSpec = serde_yaml::from_str(yaml).unwrap();
+        spec.inventory.resolve();
+        assert_eq!(
+            spec.inventory.hosts[0].known_hosts.as_deref(),
+            Some(std::path::Path::new("/etc/ssh/known_hosts"))
+        );
+        assert_eq!(spec.inventory.hosts[0].strict_host_key, Some(true));
+        assert!(spec.inventory.hosts[0].become_root);
+        // Host-level override takes precedence.
+        assert_eq!(spec.inventory.hosts[1].strict_host_key, Some(false));
     }
 }

@@ -1,7 +1,7 @@
 //! `crater verify` 的契约:**没部署过 ≠ 漂了**。
 //!
-//! 这是引入状态记录的全部理由 —— 没有记录时,一个"全是 +"的 plan 与一台真漂了的
-//! 机器长得一模一样,verify 只能靠猜。这些测试守住这个区分。
+//! 用真实 POSIX 文件系统当目标(LocalCtx),所以仅在 Unix 目标上运行。
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

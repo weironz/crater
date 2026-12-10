@@ -139,6 +139,27 @@ pub fn sha256_hex(data: &[u8]) -> String {
     s
 }
 
+/// Stream-compute the hex sha256 of a file with bounded memory (256 KiB buffer),
+/// suitable for multi-hundred-MB offline bundles and backup archives.
+pub fn sha256_file(path: &Path) -> crate::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    let out = h.finalize();
+    let mut s = String::with_capacity(out.len() * 2);
+    for b in out {
+        s.push_str(&format!("{b:02x}"));
+    }
+    Ok(s)
+}
+
 /// A staging directory layout for a bundle, before/after (un)packing.
 pub struct BundleStage {
     pub root: PathBuf,

@@ -15,7 +15,11 @@ pub struct LocalCtx;
 
 impl LocalCtx {
     fn exec(cmd: &str) -> anyhow::Result<(i32, String)> {
-        let out = Command::new("sh").arg("-c").arg(cmd).output()?;
+        let out = if cfg!(windows) {
+            Command::new("cmd").args(["/C", cmd]).output()?
+        } else {
+            Command::new("sh").arg("-c").arg(cmd).output()?
+        };
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
         if !out.stderr.is_empty() {
             text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -35,11 +39,38 @@ impl Ctx for LocalCtx {
         self.write_bytes(path, content.as_bytes())
     }
     fn write_bytes(&self, path: &str, content: &[u8]) -> anyhow::Result<()> {
-        if let Some(parent) = std::path::Path::new(path).parent() {
+        if let Some(parent) = std::path::Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(path, content)?;
         Ok(())
+    }
+    fn put_file(&self, local: &std::path::Path, remote: &str) -> anyhow::Result<()> {
+        if let Some(parent) = std::path::Path::new(remote)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(local, remote)?;
+        Ok(())
+    }
+    fn fetch_file(&self, remote: &str, local: &std::path::Path) -> anyhow::Result<()> {
+        if let Some(parent) = local.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(remote, local)?;
+        Ok(())
+    }
+    fn local_file_digest(&self, src: &str) -> anyhow::Result<Option<String>> {
+        let p = std::path::Path::new(src);
+        if !p.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(crate::builtins::copy::sha256_file(p)?))
     }
     fn place_material(&self, name: &str, dest: &str) -> anyhow::Result<()> {
         anyhow::bail!("本机上下文不解析物料(`{name}` → {dest});离线闭包由执行层提供")
@@ -61,8 +92,10 @@ pub struct FakeCtx {
 pub enum Call {
     Probe(String),
     Run(String),
+    RunAsync(String, u64, u64),
     Write(String),
     Place(String, String),
+    Fetch(String, String),
 }
 
 impl Call {
@@ -72,8 +105,8 @@ impl Call {
     }
     pub fn text(&self) -> &str {
         match self {
-            Call::Probe(s) | Call::Run(s) | Call::Write(s) => s,
-            Call::Place(_, d) => d,
+            Call::Probe(s) | Call::Run(s) | Call::RunAsync(s, _, _) | Call::Write(s) => s,
+            Call::Place(_, d) | Call::Fetch(_, d) => d,
         }
     }
 }
@@ -139,6 +172,18 @@ impl Ctx for FakeCtx {
         self.log.lock().unwrap().push(Call::Run(cmd.to_string()));
         Ok(self.answer(cmd))
     }
+    fn run_async(
+        &self,
+        cmd: &str,
+        timeout_secs: u64,
+        poll_secs: u64,
+    ) -> anyhow::Result<(i32, String)> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(Call::RunAsync(cmd.to_string(), timeout_secs, poll_secs));
+        Ok(self.answer(cmd))
+    }
     fn write_file(&self, path: &str, content: &str) -> anyhow::Result<()> {
         self.log.lock().unwrap().push(Call::Write(path.to_string()));
         self.files
@@ -164,6 +209,28 @@ impl Ctx for FakeCtx {
                 .insert(path.into(), format!("<binary {} bytes>", content.len())),
         };
         Ok(())
+    }
+    fn fetch_file(&self, remote: &str, local: &std::path::Path) -> anyhow::Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(Call::Fetch(remote.to_string(), local.display().to_string()));
+        let (code, body) = self.answer(remote);
+        if code != 0 && body.is_empty() {
+            anyhow::bail!("fake fetch_file failed for {remote}");
+        }
+        if let Some(parent) = local.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(local, body.as_bytes())?;
+        Ok(())
+    }
+    fn local_file_digest(&self, src: &str) -> anyhow::Result<Option<String>> {
+        let p = std::path::Path::new(src);
+        if !p.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(crate::builtins::copy::sha256_file(p)?))
     }
     fn place_material(&self, name: &str, dest: &str) -> anyhow::Result<()> {
         self.log

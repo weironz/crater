@@ -8,7 +8,7 @@
 //! 删掉半成品 —— 内容寻址是离线可信的根,这里不能松。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context as _, Result};
 use crater_ir::eval::Scope;
@@ -151,27 +151,30 @@ impl<'a> MaterialCtx<'a> {
         self
     }
 
-    /// 控制端读、推过去 —— 用于**作者手写**的物料(systemd unit、配置、模板)。
+    /// 控制端读、流式推过去 —— 用于**作者手写**或本地大文件物料(systemd unit、配置、离线包)。
     ///
-    /// 这类内容上游没有,只能随 blueprint 走。与在线 URL 的区别只在"字节从哪来";
-    /// 落地与校验完全同路。
+    /// 走 `put_file`(流式 SFTP),二进制安全且大文件不整份进内存。
     fn push_local(&self, plan: &MaterialPlan, dest: &str) -> Result<()> {
-        let path = self.base_dir.join(&plan.source);
-        let bytes = std::fs::read(&path).with_context(|| {
-            format!(
+        let path = self.resolve_local_path(&plan.source);
+        if !path.is_file() {
+            bail!(
                 "物料 `{}`:读不到本地文件 {}(相对 blueprint 目录解析)",
                 plan.name,
                 path.display()
-            )
-        })?;
-        let text = String::from_utf8(bytes).map_err(|_| {
-            anyhow::anyhow!(
-                "物料 `{}` 是二进制本地文件 —— 当前 Ctx 只有文本通道,\
-                 二进制随 OCI 闭包一同落地",
-                plan.name
-            )
-        })?;
-        self.inner.write_file(dest, &text)
+            );
+        }
+        self.inner
+            .put_file(&path, dest)
+            .with_context(|| format!("推送本地物料 `{}`({}) 到 {dest}", plan.name, path.display()))
+    }
+
+    fn resolve_local_path(&self, src: &str) -> PathBuf {
+        let p = std::path::Path::new(src);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.base_dir.join(p)
+        }
     }
 
     /// 在线:让**目标机**去取。探针链 curl → wget,覆盖主流与精简系统。
@@ -203,15 +206,17 @@ impl<'a> MaterialCtx<'a> {
         Ok(())
     }
 
-    /// 离线:控制端把已备好的字节推过去。
-    ///
-    /// 走**字节**通道 —— 闭包里躺的是 containerd/kubeadm 这类二进制,
-    /// 用文本通道推等于闭包白建。
-    fn push_blob(&self, plan: &MaterialPlan, path: &PathBuf, dest: &str) -> Result<()> {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("读物料 `{}` 的本地 blob {}", plan.name, path.display()))?;
+    /// 离线:控制端将已备好的 blob 流式推送到目标机(恒定内存,支持数百 MB 归档)。
+    fn push_blob(&self, plan: &MaterialPlan, path: &Path, dest: &str) -> Result<()> {
+        if !path.is_file() {
+            bail!(
+                "读物料 `{}` 的本地 blob {} 失败:文件不存在",
+                plan.name,
+                path.display()
+            );
+        }
         self.inner
-            .write_bytes(dest, &bytes)
+            .put_file(path, dest)
             .with_context(|| format!("推送物料 `{}` 到 {dest}", plan.name))
     }
 
@@ -250,11 +255,39 @@ impl Ctx for MaterialCtx<'_> {
     fn run(&self, cmd: &str) -> Result<(i32, String)> {
         self.inner.run(cmd)
     }
+    fn run_async(&self, cmd: &str, timeout_secs: u64, poll_secs: u64) -> Result<(i32, String)> {
+        self.inner.run_async(cmd, timeout_secs, poll_secs)
+    }
     fn write_file(&self, path: &str, content: &str) -> Result<()> {
         self.inner.write_file(path, content)
     }
     fn write_bytes(&self, path: &str, content: &[u8]) -> Result<()> {
         self.inner.write_bytes(path, content)
+    }
+    fn put_file(&self, local: &std::path::Path, remote: &str) -> Result<()> {
+        self.inner.put_file(local, remote)
+    }
+    fn fetch_file(&self, remote: &str, local: &std::path::Path) -> Result<()> {
+        self.inner.fetch_file(remote, local)
+    }
+    fn copy_local(&self, src: &str, dest: &str) -> Result<()> {
+        let path = self.resolve_local_path(src);
+        if !path.is_file() {
+            bail!(
+                "copy `src: {src}`:读不到本地文件 {}(相对 blueprint 目录解析)",
+                path.display()
+            );
+        }
+        self.inner
+            .put_file(&path, dest)
+            .with_context(|| format!("流式推送 {} → {dest}", path.display()))
+    }
+    fn local_file_digest(&self, src: &str) -> Result<Option<String>> {
+        let path = self.resolve_local_path(src);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(crater_core::bundle::sha256_file(&path)?))
     }
 
     /// 物料名 → 渲染后的来源(image 的 ref、file 的 URL)。
@@ -313,17 +346,10 @@ impl Ctx for MaterialCtx<'_> {
             None if !is_remote(&plan.source) => self.base_dir.join(&plan.source),
             None => return Ok(None),
         };
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(digest) = crater_core::bundle::sha256_file(&path) else {
             return Ok(None);
         };
-        // 按**字节**算,不要求 UTF-8。
-        //
-        // 早先这里写的是 `String::from_utf8(bytes).ok().map(sha256_hex)` ——
-        // 对二进制必然失败、返回 None,于是 `copy` 比不出内容差异。资源路径上
-        // 还有 `upstream_changed` 兜底,而 **procedure 里 upstream_changed 恒为
-        // false**,结果是"升级时替换二进制"这件事根本不会发生。
-        // 闭包运的绝大多数就是二进制,这个 None 等于让内容寻址在最需要的地方失效。
-        Ok(Some(crater_core::bundle::sha256_hex(&bytes)))
+        Ok(Some(digest))
     }
 
     /// 读物料原文,用当前 scope 渲染 → 最终字节。

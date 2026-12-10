@@ -12,7 +12,7 @@ use anyhow::Result;
 pub use crate::eval::Scope;
 use crate::eval::{ResolvedArgs, Yaml};
 use crate::ir::{Blueprint, ResourceDecl};
-use crate::verbs::{Change, Ctx, DiffInput, Observed, Outcome, ResourceType};
+use crate::verbs::{Change, Ctx, DiffInput, FieldDiff, Observed, Outcome, ResourceType};
 
 /// plan 里的一行。
 #[derive(Debug, Clone)]
@@ -23,14 +23,20 @@ pub struct PlanItem {
     pub args: ResolvedArgs,
     pub observed: Observed,
     pub change: Change,
+    /// 为 true 时脱敏标签、差异字段与错误输出。
+    pub no_log: bool,
 }
 
 impl PlanItem {
     /// 人类一眼能认出的标识:类型 + 它作用的**那个东西**。
     ///
     /// 自动 id(`file` / `file1` / `file2`)对机器够用,对人没用 ——
-    /// 一屏 `+ file1` 看不出改的是哪个文件。这里挑该类型的"主键"参数补上。
+    /// 一屏 `+ file1` 看不出改的是哪个文件。这里挑该类型的"主键"参数补上;
+    /// 声明 `no_log: true` 时不回显具体参数值。
     pub fn label(&self) -> String {
+        if self.no_log {
+            return format!("{} {} (no_log)", self.ty, self.id);
+        }
         const KEYS: &[&str] = &["path", "dest", "name", "to", "url", "run", "cmd"];
         match KEYS
             .iter()
@@ -39,6 +45,15 @@ impl PlanItem {
             Some(v) => format!("{} {}", self.ty, elide(v)),
             None => self.id.clone(),
         }
+    }
+}
+
+fn redact_change(change: Change) -> Change {
+    match change {
+        Change::Create(_) => Change::Create(vec![FieldDiff::set("no_log", "输出已脱敏")]),
+        Change::Update(_) => Change::Update(vec![FieldDiff::set("no_log", "输出已脱敏")]),
+        Change::Unknown(_) => Change::Unknown("输出已按 no_log 脱敏".into()),
+        other => other,
     }
 }
 
@@ -123,6 +138,7 @@ struct Unit {
     id: String,
     ty: String,
     args: ResolvedArgs,
+    no_log: bool,
 }
 
 /// 展开 `on` / `when` / `each`,把声明变成**这台机器上**的一串具体待办。
@@ -169,9 +185,14 @@ fn unit(r: &ResourceDecl, scope: &Scope, id: &str) -> Result<Unit> {
     Ok(Unit {
         id: id.to_string(),
         ty: r.ty.clone(),
-        args: scope
-            .resolve_args(&r.args)
-            .map_err(|e| anyhow::anyhow!("{id}:{e}"))?,
+        args: scope.resolve_args(&r.args).map_err(|e| {
+            if r.no_log {
+                anyhow::anyhow!("{id}:参数求值失败(输出已按 no_log 脱敏)")
+            } else {
+                anyhow::anyhow!("{id}:{e}")
+            }
+        })?,
+        no_log: r.no_log,
     })
 }
 
@@ -207,16 +228,28 @@ pub fn plan_with(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx, intent: Intent) -
     for u in units {
         // L2:blueprint 自定义类型 —— 现实靠作者的探针读,动作是一支舞。
         if let Some(def) = bp.custom_type(&u.ty) {
-            let (observed, change) = plan_custom(def, ctx, scope, &u.args)?;
+            let (observed, change) = plan_custom(def, ctx, scope, &u.args).map_err(|e| {
+                if u.no_log {
+                    anyhow::anyhow!("{}:观察失败(输出已按 no_log 脱敏)", u.id)
+                } else {
+                    e
+                }
+            })?;
             if intent == Intent::Converge && !change.is_noop() {
                 upstream_changed = true;
             }
+            let change = if u.no_log {
+                redact_change(change)
+            } else {
+                change
+            };
             items.push(PlanItem {
                 id: u.id,
                 ty: u.ty,
                 args: u.args,
                 observed,
                 change,
+                no_log: u.no_log,
             });
             continue;
         }
@@ -227,10 +260,17 @@ pub fn plan_with(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx, intent: Intent) -
                 args: u.args,
                 observed: Observed::default(),
                 change: Change::Unknown(format!("类型 `{}` 尚无五动词实现", u.ty)),
+                no_log: u.no_log,
             });
             continue;
         };
-        let observed = rt.observe(ctx, &u.args)?;
+        let observed = rt.observe(ctx, &u.args).map_err(|e| {
+            if u.no_log {
+                anyhow::anyhow!("{}:观察失败(输出已按 no_log 脱敏)", u.id)
+            } else {
+                e
+            }
+        })?;
         let change = rt.diff(&DiffInput {
             args: &u.args,
             observed: &observed,
@@ -241,12 +281,18 @@ pub fn plan_with(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx, intent: Intent) -
         {
             upstream_changed = true;
         }
+        let change = if u.no_log {
+            redact_change(change)
+        } else {
+            change
+        };
         items.push(PlanItem {
             id: u.id,
             ty: u.ty,
             args: u.args,
             observed,
             change,
+            no_log: u.no_log,
         });
     }
     Ok(Plan { items })
@@ -323,10 +369,17 @@ pub fn converge_item(
     // 代价是首次变更之后的每一项多一次探针。这个代价换的是"配置改了服务
     // 一定重启" —— 那是本工具最基本的承诺之一。
     let planned;
+    let map_err = |e: anyhow::Error| {
+        if item.no_log {
+            anyhow::anyhow!("{}: 执行失败(输出已按 no_log 脱敏)", item.id)
+        } else {
+            anyhow::anyhow!("{}: {e}", item.id)
+        }
+    };
     let change = if upstream_changed && bp.custom_type(&item.ty).is_none() {
         let rt = resolve_type(bp, &item.ty)
             .ok_or_else(|| anyhow::anyhow!("类型 `{}` 无实现", item.ty))?;
-        let fresh = rt.observe(ctx, &item.args)?;
+        let fresh = rt.observe(ctx, &item.args).map_err(&map_err)?;
         planned = rt.diff(&DiffInput {
             args: &item.args,
             observed: &fresh,
@@ -339,20 +392,10 @@ pub fn converge_item(
     match change {
         Change::Ok => Ok((Outcome::Ok, false)),
 
-        // 计划期说不清的项:**执行前重新观察一次**,再决定做不做。
-        //
-        // plan 是对"当下现实"的一次性预测,而 converge 走到这一项时现实
-        // 往往已经变了 —— `lineinfile` 要改的 postgresql.conf,是同一轮里
-        // 更早那条 `package` 装出来的。用陈旧的判断跳过它,等于让"同一次
-        // apply 内部的先后依赖"永远不成立。
-        //
-        // 重新观察后仍说不清(裸 shell 这类),就**照跑**并记 warn ——
-        // "接住,不羞辱,但可见"。此前是直接跳过,于是逃生舱形同虚设:
-        // 没写 check 的 shell 在 apply 时一次都不会执行。
         Change::Unknown(_) if bp.custom_type(&item.ty).is_none() => {
             let rt = resolve_type(bp, &item.ty)
                 .ok_or_else(|| anyhow::anyhow!("类型 `{}` 无实现", item.ty))?;
-            let fresh = rt.observe(ctx, &item.args)?;
+            let fresh = rt.observe(ctx, &item.args).map_err(&map_err)?;
             let again = rt.diff(&DiffInput {
                 args: &item.args,
                 observed: &fresh,
@@ -361,28 +404,15 @@ pub fn converge_item(
             match again {
                 Change::Ok => Ok((Outcome::Ok, true)),
                 Change::Unknown(_) => {
-                    // 「说不清」有两种,处置**相反**(D-135):
-                    //
-                    // - **什么都观察不到**(裸 shell 没写 `check:`)→ 照跑。
-                    //   跑它就是它的全部语义,不跑等于这一步永远不执行。
-                    // - **观察得到、只是比不了**(物料没声明 sha256,判不出
-                    //   目标上那份是不是它)→ **不动**。动了就是猜,而这里
-                    //   猜的代价是每次 apply 都重推一遍几百 MB 的物料。
-                    //
-                    // 判据用"这次观察到了什么"而不是类型名:前者是事实,
-                    // 后者要维护一张会漏的名单。
                     let blind = !fresh.present && fresh.fields.is_empty();
                     if !blind {
                         return Ok((Outcome::Warn, false));
                     }
-                    rt.apply(ctx, &item.args, &again)
-                        .map_err(|e| anyhow::anyhow!("{}: {e}", item.id))?;
+                    rt.apply(ctx, &item.args, &again).map_err(&map_err)?;
                     Ok((Outcome::Warn, true))
                 }
                 determinate => {
-                    let outcome = rt
-                        .apply(ctx, &item.args, &determinate)
-                        .map_err(|e| anyhow::anyhow!("{}: {e}", item.id))?;
+                    let outcome = rt.apply(ctx, &item.args, &determinate).map_err(&map_err)?;
                     Ok((outcome, true))
                 }
             }
@@ -393,9 +423,7 @@ pub fn converge_item(
         change => {
             let rt = resolve_type(bp, &item.ty)
                 .ok_or_else(|| anyhow::anyhow!("类型 `{}` 无实现", item.ty))?;
-            let outcome = rt
-                .apply(ctx, &item.args, change)
-                .map_err(|e| anyhow::anyhow!("{}: {e}", item.id))?;
+            let outcome = rt.apply(ctx, &item.args, change).map_err(&map_err)?;
             Ok((outcome, outcome == Outcome::Changed))
         }
     }
@@ -454,6 +482,7 @@ fn plan_destroy_inner(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx) -> Result<Pl
                 args: u.args,
                 observed,
                 change,
+                no_log: u.no_log,
             });
             continue;
         }
@@ -464,6 +493,7 @@ fn plan_destroy_inner(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx) -> Result<Pl
                 args: u.args,
                 observed: Observed::default(),
                 change: Change::Unknown(format!("类型 `{}` 尚无五动词实现", u.ty)),
+                no_log: u.no_log,
             });
             continue;
         };
@@ -483,6 +513,7 @@ fn plan_destroy_inner(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx) -> Result<Pl
             args: u.args,
             observed,
             change,
+            no_log: u.no_log,
         });
     }
     Ok(Plan { items })
@@ -556,4 +587,57 @@ pub fn with_overrides(mut scope: Scope, overrides: &[(String, Yaml)]) -> Scope {
         scope.params.insert(k.clone(), v.clone());
     }
     scope
+}
+
+#[cfg(test)]
+mod no_log_tests {
+    use super::*;
+    use crate::ctx::FakeCtx;
+    use crate::parse::blueprint_from_str;
+
+    #[test]
+    fn no_log_redacts_plan_label_diff_and_failure_output() {
+        let bp = blueprint_from_str(
+            r#"
+name: secret-demo
+resources:
+  - id: run-secret
+    no_log: true
+    shell:
+      cmd: "echo TopSecretToken999 && exit 1"
+      check: "test -f /never"
+"#,
+        )
+        .unwrap();
+        let ctx = FakeCtx::new().on("test -f /never", 1, "").on(
+            "TopSecretToken999",
+            1,
+            "leaked stdout TopSecretToken999",
+        );
+
+        let p = plan(&bp, &scope_from_defaults(&bp), &ctx).unwrap();
+        assert_eq!(p.items.len(), 1);
+        let item = &p.items[0];
+        assert!(item.no_log);
+        assert!(
+            !item.label().contains("TopSecretToken999"),
+            "label 不得泄漏秘密: {}",
+            item.label()
+        );
+        for f in item.change.fields() {
+            assert!(
+                !f.to_string().contains("TopSecretToken999"),
+                "diff 不得泄漏秘密: {f}"
+            );
+        }
+
+        let err = converge(&bp, &scope_from_defaults(&bp), &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("TopSecretToken999"),
+            "报错不得泄漏秘密: {err}"
+        );
+        assert!(err.contains("no_log"), "{err}");
+    }
 }

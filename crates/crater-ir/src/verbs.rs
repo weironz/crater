@@ -147,6 +147,19 @@ pub trait Ctx: Send + Sync {
     fn probe(&self, cmd: &str) -> anyhow::Result<(i32, String)>;
     /// 在目标上执行写命令 → (退出码, stdout+stderr)。
     fn run(&self, cmd: &str) -> anyhow::Result<(i32, String)>;
+
+    /// 在目标上以后台异步 + 周期轮询方式执行长耗时命令 → (退出码, stdout+stderr)。
+    /// `timeout_secs` 为最大允许耗时(秒),`poll_secs` 为轮询间隔(秒)。
+    /// 默认退化为同步 [`Ctx::run`]。
+    fn run_async(
+        &self,
+        cmd: &str,
+        _timeout_secs: u64,
+        _poll_secs: u64,
+    ) -> anyhow::Result<(i32, String)> {
+        self.run(cmd)
+    }
+
     /// 写一份**文本**文件内容到目标路径。
     fn write_file(&self, path: &str, content: &str) -> anyhow::Result<()>;
 
@@ -163,6 +176,32 @@ pub trait Ctx: Send + Sync {
             )
         })?;
         self.write_file(path, text)
+    }
+
+    /// 将控制端本地文件流式推送到目标路径(大文件不整份读入内存)。
+    /// 默认实现读取字节并转调 [`Ctx::write_bytes`],真实传输层应覆盖为流式 SFTP。
+    fn put_file(&self, local: &std::path::Path, remote: &str) -> anyhow::Result<()> {
+        let bytes = std::fs::read(local)
+            .map_err(|e| anyhow::anyhow!("读取本地文件 {} 失败:{e}", local.display()))?;
+        self.write_bytes(remote, &bytes)
+    }
+
+    /// 从目标路径流式拉回文件到控制端本地路径(大文件不整份读入内存)。
+    fn fetch_file(&self, remote: &str, local: &std::path::Path) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "此上下文不支持从目标机拉回文件({remote} → {})",
+            local.display()
+        )
+    }
+
+    /// 把控制端本地文件 `src`(由外层上下文按蓝图目录解析相对路径)推到目标 `dest`。
+    fn copy_local(&self, src: &str, dest: &str) -> anyhow::Result<()> {
+        self.put_file(std::path::Path::new(src), dest)
+    }
+
+    /// 计算控制端本地文件 `src` 的 sha256 摘要(供 `copy: { src: ... }` plan 幂等比对)。
+    fn local_file_digest(&self, _src: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
     }
     /// 把一份物料落到目标路径(在线取 URL / 离线推 blob,由执行层决定)。
     fn place_material(&self, name: &str, dest: &str) -> anyhow::Result<()>;

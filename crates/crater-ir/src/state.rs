@@ -13,7 +13,7 @@
 //! 放在这个刻意保持最小依赖面的 crate 里并不合适 —— 换后端只需再实现这个 trait。
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::plan::Plan;
@@ -181,10 +181,17 @@ impl FileStore {
         FileStore { root: root.into() }
     }
 
-    /// 默认位置:`~/.crater/state/`。
+    /// 默认位置:`$CRATER_HOME/state/` 或 `~/.crater/state/`(跨平台)。
     pub fn default_location() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        FileStore::new(Path::new(&home).join(".crater").join("state"))
+        if let Some(h) = std::env::var_os("CRATER_HOME").filter(|v| !v.is_empty()) {
+            return FileStore::new(PathBuf::from(h).join("state"));
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        FileStore::new(home.join(".crater").join("state"))
     }
 
     fn path_of(&self, id: &str) -> PathBuf {
@@ -369,6 +376,7 @@ mod tests {
             args: Default::default(),
             observed: Observed::present([("mode", "750".into())]),
             change,
+            no_log: false,
         }
     }
 

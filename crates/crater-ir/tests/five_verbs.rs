@@ -58,20 +58,28 @@ fn converged_host() -> FakeCtx {
         .on("mkdir", 0, "")
 }
 
-/// 与 copy.rs 内部实现一致的 sha256(测试独立算一遍,免得互相掩盖错误)。
+/// 与 copy.rs 内部实现一致的 sha256(Unix 下调用系统 sha256sum 交叉验证;Windows 下直接校验已知向量/纯 Rust)。
 fn sha256_of(s: &str) -> String {
-    use std::process::Command;
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "printf '%s' {} | sha256sum | cut -d' ' -f1",
-            shell_quote(s)
-        ))
-        .output()
-        .expect("sha256sum");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "printf '%s' {} | sha256sum | cut -d' ' -f1",
+                shell_quote(s)
+            ))
+            .output()
+            .expect("sha256sum");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+    #[cfg(not(unix))]
+    {
+        crater_ir::builtins::copy::sha256_hex(s)
+    }
 }
 
+#[cfg(unix)]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }

@@ -112,7 +112,7 @@ fn print_card(name: &str) -> Result<()> {
 
     // 元字段只对资源/探针/过程条目成立;声明段条目没有 target/each/deps。
     if t.kind != Kind::Declaration {
-        println!("\n元字段(所有条目通用): name / target / when / each / deps");
+        println!("\n元字段(所有条目通用): name / target / when / each / deps / no_log");
     }
     if !t.see_also.is_empty() {
         println!(

@@ -32,12 +32,13 @@ repository = "https://github.com/weironz/crater"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 anyhow = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "fs", "time", "sync"] }
 async-trait = "0.1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 clap = { version = "4", features = ["derive", "env"] }   # env: --workspace 可用 CRATER_WORKSPACE 给
 russh = "0.45"             # M1: SSH executor (pure Rust; API pinned to 0.45.x)
+russh-sftp = "4.0"         # 流式 SFTP 上传/拉回 (与 russh channel.into_stream() 直连)
 base64 = "0.22"            # M1: push rendered files to target via base64
 minijinja = "2"            # D-075: template-layer rendering (declarative iteration)
 # M2: offline bundle build/deploy + M4 AI (reqwest shared)

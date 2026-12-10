@@ -215,14 +215,22 @@ pub static BUILTINS: &[BuiltinType] = &[
     t!("copy", Resource, "把内容放到目标路径;幂等靠内容寻址(sha256)而非时间戳", [
         f!("dest", Path, req, "目标路径"),
         f!("content", Str, one_of "来源", "内联文本,可含 ${} 插值"),
-        f!("src", Path, one_of "来源", "控制端文件(相对 blueprint 目录)"),
+        f!("src", Path, one_of "来源", "控制端文件(相对 blueprint 目录或绝对路径,流式 SFTP 推送)"),
         f!("material", Material, one_of "来源", "materials: 里声明的物料名"),
         f!("mode", Mode, opt, "权限,带引号八进制"),
         f!("owner", Str, opt, "属主"),
         f!("group", Str, opt, "属组"),
-    ], note: "三种来源恰择其一。用 material 时,若物料声明了 sha256 或是本地文件,\
-              plan 期即可内容寻址比对;远端且无 sha256 则只能退回\"上游变没变\"的粗判据。",
-      see: ["template", "file"]),
+    ], note: "三种来源恰择其一。用 material 或 src 时,控制端可算 sha256 实现内容寻址比对,\
+              大文件通过流式 SFTP 分块传输不占整份内存。",
+      see: ["fetch", "template", "file"]),
+    t!("fetch", Resource, "从目标机流式拉回文件到控制端本地路径(支持大体积备份/结果证明)", [
+        f!("src", Path, req, "目标机上的源文件路径"),
+        f!("dest", Path, req, "控制端本地落点路径"),
+        f!("mode", Mode, opt, "控制端本地文件权限(Unix 生效,如 \"0600\")"),
+        f!("verify", Bool, opt, "拉回后是否校验远端与本地 sha256,默认 true"),
+    ], note: "走流式 SFTP 传输(大文件内存占用恒定),落地采用临时文件原子重命名。\
+              已存在同摘要本地文件时幂等跳过;退役时不删除已拉回的本地文件。",
+      see: ["copy"]),
     t!("template", Resource, "渲染一份模板物料到目标路径(纯替换,无条件无循环)", [
         f!("dest", Path, req, "目标路径"),
         f!("material", Material, one_of "来源", "作为模板的物料名"),
@@ -412,6 +420,8 @@ pub static BUILTINS: &[BuiltinType] = &[
         f!("env", Map, opt, "环境变量;探针与命令共享同一套"),
         f!("expect", Int, opt, "期望退出码,默认 0"),
         f!("chdir", Path, opt, "工作目录"),
+        f!("async", Int, opt, "超长任务异步超时(秒):>0 时在远端后台运行并轮询防断连"),
+        f!("poll", Int, opt, "异步轮询间隔(秒),默认 10"),
     ], free: "run",
       note: "**按出现位置有两套用法**:动作位(procedures 步骤 / resources)用 argv+flags,\
               可带 creates 幂等护栏;探针位(preflight / health / 自定义类型的 observe)\
@@ -427,6 +437,8 @@ pub static BUILTINS: &[BuiltinType] = &[
         f!("env", Map, opt, "环境变量;check 与 cmd 共享"),
         f!("chdir", Path, opt, "工作目录"),
         f!("creates", Path, opt, "幂等探针:此路径存在即跳过"),
+        f!("async", Int, opt, "超长任务异步超时(秒):>0 时在远端后台运行并轮询防断连"),
+        f!("poll", Int, opt, "异步轮询间隔(秒),默认 10"),
     ], free: "cmd",
       note: "没有 check 就无法预演,plan 显示 `?` 并计入\"模型化欠债\" —— 接住,不羞辱,但可见。\
               退役无逆操作(返回 warn);想要退役行为请写进 procedure。\

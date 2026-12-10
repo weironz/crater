@@ -467,9 +467,7 @@ fn last_verify_ts(app: &AppDef) -> u64 {
     let bp_name = crater_ir::parse::blueprint_from_path(Path::new(&app.blueprint))
         .map(|b| b.name)
         .unwrap_or_default();
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let dir = PathBuf::from(home)
-        .join(".crater")
+    let dir = crater_core::store::ImageStore::home()
         .join("ui")
         .join("verify");
     let mut latest = 0u64;

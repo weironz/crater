@@ -67,14 +67,34 @@ fn index_lock() -> &'static std::sync::Mutex<()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
+/// Cross-platform user home directory: `HOME` (Unix / Git Bash / explicit
+/// override) → `USERPROFILE` (Windows) → `HOMEDRIVE` + `HOMEPATH`.
+pub fn user_home_dir() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    if let Some(h) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    if let (Some(drive), Some(path)) = (
+        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+    ) {
+        let mut p = PathBuf::from(drive);
+        p.push(path);
+        return Some(p);
+    }
+    None
+}
+
 impl ImageStore {
-    /// `$CRATER_HOME` or `~/.crater`.
+    /// `$CRATER_HOME` or `~/.crater` (cross-platform: `HOME` / `USERPROFILE`).
     pub fn home() -> PathBuf {
-        if let Ok(h) = std::env::var("CRATER_HOME") {
+        if let Some(h) = std::env::var_os("CRATER_HOME").filter(|v| !v.is_empty()) {
             return PathBuf::from(h);
         }
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
-        PathBuf::from(home).join(".crater")
+        let home = user_home_dir().unwrap_or_else(std::env::temp_dir);
+        home.join(".crater")
     }
 
     pub fn open() -> crate::Result<Self> {
@@ -1457,10 +1477,8 @@ pub fn registry_of(reference: &str) -> String {
 /// 的气质是静态单二进制、不依赖宿主上装了什么 —— 装了助手的人用
 /// `crater registry login` 一句话就能补上。
 fn docker_login(registry: &str) -> Option<(String, String)> {
-    let home = std::env::var("HOME").ok()?;
-    let path = std::path::Path::new(&home)
-        .join(".docker")
-        .join("config.json");
+    let home = user_home_dir()?;
+    let path = home.join(".docker").join("config.json");
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     docker_login_in(&v, registry)
 }

@@ -158,7 +158,9 @@ impl<'a> Facts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ctx::{FakeCtx, LocalCtx};
+    use crate::ctx::FakeCtx;
+    #[cfg(unix)]
+    use crate::ctx::LocalCtx;
 
     #[test]
     fn arch_aliases_normalize_to_oci_names() {
@@ -206,6 +208,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn real_host_reports_a_plausible_arch() {
         let facts = Facts::new(&LocalCtx);
         let arch = facts.get("arch").unwrap().unwrap();

@@ -17,9 +17,7 @@ use crater_ir::state::{FileStore, Store};
 use serde_json::json;
 
 fn snap_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home)
-        .join(".crater")
+    crater_core::store::ImageStore::home()
         .join("ui")
         .join("verify")
 }

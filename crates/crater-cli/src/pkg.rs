@@ -120,7 +120,6 @@ type SkippedFile = (String, &'static str);
 
 /// 走一遍目录,收出要进包的文件与被排除的清单。
 fn collect(root: &Path) -> Result<(Vec<PackedFile>, Vec<SkippedFile>)> {
-    use std::os::unix::fs::PermissionsExt;
     let mut files = Vec::new();
     let mut skipped = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -144,18 +143,36 @@ fn collect(root: &Path) -> Result<(Vec<PackedFile>, Vec<SkippedFile>)> {
                 continue;
             }
             let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
-            let rels = rel.display().to_string();
+            // 包内路径一律用 POSIX `/` 分隔,保证 Windows 打包在 Linux 解包一致。
+            let rels = rel.to_string_lossy().replace('\\', "/");
             if let Some(why) = packable(&rel) {
                 skipped.push((rels, why));
                 continue;
             }
             let data = std::fs::read(&p).with_context(|| format!("读 {}", p.display()))?;
-            let mode = std::fs::metadata(&p)?.permissions().mode() & 0o7777;
+            let mode = file_mode(&p, &data)?;
             files.push((rels, data, mode));
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((files, skipped))
+}
+
+#[cfg(unix)]
+fn file_mode(path: &Path, _data: &[u8]) -> Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::metadata(path)?.permissions().mode() & 0o7777)
+}
+
+#[cfg(not(unix))]
+fn file_mode(path: &Path, data: &[u8]) -> Result<u32> {
+    // Windows 没有 POSIX mode 位:shebang 脚本或 .sh 给 0755,其余普通文件 0644。
+    let is_exec = data.starts_with(b"#!")
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sh"));
+    Ok(if is_exec { 0o755 } else { 0o644 })
 }
 
 /// 扫一遍要进包的文本,撞上字面口令就拒绝。
@@ -170,7 +187,13 @@ fn refuse_literal_secrets(files: &[(String, Vec<u8>, u32)]) -> Result<()> {
         };
         for (i, line) in text.lines().enumerate() {
             let t = line.trim_start();
-            for key in ["password:", "passwd:", "secret_key:", "token:"] {
+            for key in [
+                "password:",
+                "become_password:",
+                "passwd:",
+                "secret_key:",
+                "token:",
+            ] {
                 let Some(v) = t.strip_prefix(key) else {
                     continue;
                 };
@@ -274,8 +297,8 @@ async fn assemble(
         let rel = bp_file0
             .strip_prefix(&root0)
             .unwrap_or(&bp_file0)
-            .display()
-            .to_string();
+            .to_string_lossy()
+            .replace('\\', "/");
         let f = files
             .iter_mut()
             .find(|f| f.0 == rel)
@@ -291,6 +314,7 @@ async fn assemble(
 
         let dir = tempfile::tempdir()?;
         for (rel, data, mode) in &files {
+            let _ = mode;
             let p = dir.path().join(rel);
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent)?;

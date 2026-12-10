@@ -488,7 +488,16 @@ impl ResourceType for Shell {
             Some(d) => format!("cd {} && {cmd}", sh(d)),
             None => cmd.to_string(),
         };
-        run_ok(ctx, &with_env(args, &full))?;
+        let command = with_env(args, &full);
+        if let Some(timeout) = args.get("async").and_then(Yaml::as_u64).filter(|&t| t > 0) {
+            let poll = args.get("poll").and_then(Yaml::as_u64).unwrap_or(10).max(1);
+            let (code, out) = ctx.run_async(&command, timeout, poll)?;
+            if code != 0 {
+                anyhow::bail!("命令失败(exit {code}):{command}\n{}", out.trim());
+            }
+        } else {
+            run_ok(ctx, &command)?;
+        }
         Ok(Outcome::Changed)
     }
     fn destroy(&self, _c: &dyn Ctx, _a: &ResolvedArgs, _o: &Observed) -> Result<Outcome> {
@@ -605,7 +614,125 @@ probe_type!(ServiceActive, "service_active", |a| {
     )
 });
 
-probe_type!(CmdProbe, "cmd", |a| { render_cmd(a) });
+/// `cmd` —— 结构化命令(`argv`+`flags` 或只读探针 `run`)。
+///
+/// 支持 `creates:` 幂等、`env:`、`chdir:`、`expect:` 期望退出码,以及
+/// `async:`/`poll:` 超长任务远端后台轮询;不带 `creates`/`async` 时保持
+/// `health:` 只读探针语义。
+pub struct CmdProbe;
+
+impl CmdProbe {
+    fn full_command(args: &ResolvedArgs) -> String {
+        let raw = render_cmd(args);
+        let with_dir = match arg_str_opt(args, "chdir") {
+            Some(d) => format!("cd {} && {raw}", sh(d)),
+            None => raw,
+        };
+        with_env(args, &with_dir)
+    }
+
+    fn expected_code(args: &ResolvedArgs) -> i32 {
+        args.get("expect").and_then(Yaml::as_i64).unwrap_or(0) as i32
+    }
+
+    fn async_cfg(args: &ResolvedArgs) -> Option<(u64, u64)> {
+        let timeout = args
+            .get("async")
+            .and_then(Yaml::as_u64)
+            .filter(|&t| t > 0)?;
+        let poll = args.get("poll").and_then(Yaml::as_u64).unwrap_or(10).max(1);
+        Some((timeout, poll))
+    }
+}
+
+impl ResourceType for CmdProbe {
+    fn name(&self) -> &'static str {
+        "cmd"
+    }
+
+    fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
+        if let Some(path) = arg_str_opt(args, "creates") {
+            let (code, _) = ctx.probe(&format!("test -e {}", sh(path)))?;
+            return Ok(if code == 0 {
+                Observed::present([("creates", "exists".into())])
+            } else {
+                Observed::absent()
+            });
+        }
+        if Self::async_cfg(args).is_some() {
+            // 异步长任务绝不能在 plan/observe 期偷偷执行。
+            return Ok(Observed::default());
+        }
+        let expect = Self::expected_code(args);
+        let (code, out) = ctx.probe(&Self::full_command(args))?;
+        Ok(Observed::present([
+            ("healthy", (code == expect).to_string()),
+            ("detail", out.trim().to_string()),
+        ]))
+    }
+
+    fn diff(&self, input: &DiffInput) -> Change {
+        if arg_str_opt(input.args, "creates").is_some() {
+            return if input.observed.present {
+                Change::Ok
+            } else {
+                Change::Create(vec![FieldDiff::set(
+                    "cmd",
+                    truncate(&render_cmd(input.args)),
+                )])
+            };
+        }
+        if Self::async_cfg(input.args).is_some() {
+            return Change::Unknown("异步 cmd 未声明 `creates:`,无法预演".into());
+        }
+        if input.observed.get("healthy") == Some("true") {
+            Change::Ok
+        } else {
+            Change::Update(vec![FieldDiff::set(
+                "health",
+                input.observed.get("detail").unwrap_or("探测失败"),
+            )])
+        }
+    }
+
+    fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _c: &Change) -> Result<Outcome> {
+        let expect = Self::expected_code(args);
+        let command = Self::full_command(args);
+        if let Some((timeout, poll)) = Self::async_cfg(args) {
+            let (code, out) = ctx.run_async(&command, timeout, poll)?;
+            if code != expect {
+                anyhow::bail!(
+                    "异步命令失败(exit {code}, 期望 {expect}):{command}\n{}",
+                    out.trim()
+                );
+            }
+            return Ok(Outcome::Changed);
+        }
+        if arg_str_opt(args, "creates").is_some() {
+            let (code, out) = ctx.run(&command)?;
+            if code != expect {
+                anyhow::bail!(
+                    "命令失败(exit {code}, 期望 {expect}):{command}\n{}",
+                    out.trim()
+                );
+            }
+            return Ok(Outcome::Changed);
+        }
+        let observed = self.observe(ctx, args)?;
+        if observed.get("healthy") == Some("true") {
+            Ok(Outcome::Ok)
+        } else {
+            anyhow::bail!(
+                "健康探针 `cmd` 未通过:{}",
+                observed.get("detail").unwrap_or("(无输出)")
+            )
+        }
+    }
+
+    fn destroy(&self, _c: &dyn Ctx, _a: &ResolvedArgs, _o: &Observed) -> Result<Outcome> {
+        Ok(Outcome::Ok)
+    }
+}
 
 /// 把 `cmd` 渲染成一条可执行命令行。
 ///
@@ -874,5 +1001,43 @@ mod tests {
         let ctx = FakeCtx::new();
         let a = args(&[("material", Yaml::from("img-apiserver"))]);
         assert!(ImagePresent.apply(&ctx, &a, &Change::Ok).is_err());
+    }
+
+    #[test]
+    fn shell_and_cmd_route_async_tasks_through_run_async() {
+        let ctx = FakeCtx::new().on("maintenance.py", 0, "done");
+        let a = args(&[
+            ("cmd", Yaml::from("python3 maintenance.py")),
+            ("async", Yaml::from(10800)),
+            ("poll", Yaml::from(10)),
+        ]);
+        Shell.apply(&ctx, &a, &Change::Create(vec![])).unwrap();
+        assert_eq!(
+            ctx.calls(),
+            vec![crate::ctx::Call::RunAsync(
+                "python3 maintenance.py".into(),
+                10800,
+                10
+            )]
+        );
+
+        let ctx2 = FakeCtx::new().on("maintenance.py", 0, "ok");
+        let a2: ResolvedArgs =
+            serde_yaml::from_str("argv: [python3, maintenance.py]\nasync: 3600\npoll: 5\n")
+                .unwrap();
+        // Async cmd must NEVER execute during observe/plan.
+        let obs = CmdProbe.observe(&ctx2, &a2).unwrap();
+        assert!(ctx2.calls().is_empty(), "async cmd 不应在 observe 期执行");
+        assert!(matches!(diff(&CmdProbe, &a2, &obs), Change::Unknown(_)));
+
+        CmdProbe.apply(&ctx2, &a2, &Change::Create(vec![])).unwrap();
+        assert_eq!(
+            ctx2.calls(),
+            vec![crate::ctx::Call::RunAsync(
+                "'python3' 'maintenance.py'".into(),
+                3600,
+                5
+            )]
+        );
     }
 }

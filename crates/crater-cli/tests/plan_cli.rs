@@ -1,7 +1,7 @@
 //! `crater plan` 走新 IR 管线时的命令行契约。
 //!
-//! 用真实文件系统当目标(LocalCtx),所以这些测试同时是**"plan 不写入"这条纪律的
-//! 端到端证据**:跑完 plan 之后目录必须仍然不存在。
+//! 用真实 POSIX 文件系统当目标(LocalCtx),所以仅在 Unix 目标上运行。
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

@@ -87,6 +87,8 @@ pub struct ResourceDecl {
     pub each: Option<Each>,
     /// 显式依赖。默认按**声明顺序**建边,这里只用于跨序/并行优化(进阶用法)。
     pub deps: Vec<String>,
+    /// 脱敏开关:为 true 时不在计划差异、错误详情或事件流中输出参数/命令/标准输出。
+    pub no_log: bool,
     /// 源码行号(诊断用)。
     pub line: Option<usize>,
 }
@@ -137,6 +139,8 @@ pub struct Step {
     /// 作用域继承本步 `on:`;消费方写 `${facts.<name>}`,引擎按依赖阻塞等待。
     pub exports: BTreeMap<String, String>,
     pub strategy: Strategy,
+    /// 脱敏开关:为 true 时不在错误详情或日志中回显敏感输出。
+    pub no_log: bool,
     pub line: Option<usize>,
 }
 

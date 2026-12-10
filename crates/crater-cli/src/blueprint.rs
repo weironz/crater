@@ -72,12 +72,30 @@ impl Ctx for RemoteCtx {
     fn run(&self, cmd: &str) -> anyhow::Result<(i32, String)> {
         self.exec_sync(cmd)
     }
+    fn run_async(
+        &self,
+        cmd: &str,
+        timeout_secs: u64,
+        poll_secs: u64,
+    ) -> anyhow::Result<(i32, String)> {
+        let out = self.bridge(self.exec.run_async(cmd, timeout_secs, poll_secs))?;
+        let mut text = out.stdout;
+        if !out.stderr.is_empty() {
+            text.push_str(&out.stderr);
+        }
+        Ok((out.code, text))
+    }
     fn write_file(&self, path: &str, content: &str) -> anyhow::Result<()> {
         self.bridge(self.exec.write_file(path, content.as_bytes()))
     }
     fn write_bytes(&self, path: &str, content: &[u8]) -> anyhow::Result<()> {
-        // Executor 侧本就走分块 base64,二进制安全 —— 这里只是把它接出来。
         self.bridge(self.exec.write_file(path, content))
+    }
+    fn put_file(&self, local: &Path, remote: &str) -> anyhow::Result<()> {
+        self.bridge(self.exec.put_file(local, remote))
+    }
+    fn fetch_file(&self, remote: &str, local: &Path) -> anyhow::Result<()> {
+        self.bridge(self.exec.fetch_file(remote, local))
     }
     fn place_material(&self, name: &str, dest: &str) -> anyhow::Result<()> {
         // 物料解析由 `MaterialCtx` 包在外层完成;裸的传输层不该知道物料是什么。

@@ -51,10 +51,14 @@ impl ResourceType for Copy {
             ("owner", lines.next().unwrap_or_default().trim().to_string()),
             ("group", lines.next().unwrap_or_default().trim().to_string()),
         ]);
-        // 内容来自物料时,把**期望摘要**一并取来 —— 它是控制端事实,
+        // 内容来自物料或控制端本地文件时,把**期望摘要**一并取来 —— 它是控制端事实,
         // 没有它 diff 只能报"说不清",verify 就永远给不出绿灯。
         if let Some(name) = arg_str_opt(args, "material") {
             if let Some(want) = ctx.material_digest(name)? {
+                obs.fields.insert("want_sha256".into(), want);
+            }
+        } else if let Some(src) = arg_str_opt(args, "src") {
+            if let Some(want) = ctx.local_file_digest(src)? {
                 obs.fields.insert("want_sha256".into(), want);
             }
         }
@@ -147,7 +151,7 @@ impl ResourceType for Copy {
         } else if let Some(material) = arg_str_opt(args, "material") {
             ctx.place_material(material, dest)?;
         } else if let Some(src) = arg_str_opt(args, "src") {
-            anyhow::bail!("`src: {src}` 需要控制端读文件,由执行层提供(本层不碰文件系统)");
+            ctx.copy_local(src, dest)?;
         } else {
             anyhow::bail!("copy 需要 content / src / material 之一");
         }
@@ -196,10 +200,39 @@ fn short(sha: &str) -> String {
 
 /// 纯 Rust sha256(不引依赖:本 crate 只做前端 + 契约,保持依赖面最小)。
 pub fn sha256_hex(data: &str) -> String {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
+    sha256_bytes(data.as_bytes())
+}
+
+/// 纯 Rust 流式文件 sha256(恒定内存,供大文件 `copy.src` 与 `fetch` 校验使用)。
+pub fn sha256_file(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut state = Sha256State::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        state.update(&buf[..n]);
+    }
+    Ok(state.finalize_hex())
+}
+
+pub fn sha256_bytes(data: &[u8]) -> String {
+    let mut state = Sha256State::new();
+    state.update(data);
+    state.finalize_hex()
+}
+
+struct Sha256State {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256State {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -212,18 +245,24 @@ pub fn sha256_hex(data: &str) -> String {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut msg = data.as_bytes().to_vec();
-    let bit_len = (msg.len() as u64) * 8;
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks(64) {
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (i, slot) in w[..16].iter_mut().enumerate() {
+            let o = i * 4;
+            *slot = u32::from_be_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -233,15 +272,15 @@ pub fn sha256_hex(data: &str) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for (&k, &wi) in Self::K.iter().zip(&w) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let t1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k)
+                .wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -258,7 +297,47 @@ pub fn sha256_hex(data: &str) -> String {
             *slot = slot.wrapping_add(v);
         }
     }
-    h.iter().map(|w| format!("{w:08x}")).collect()
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len() as u64;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.h, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().expect("64 bytes");
+            Self::compress(&mut self.h, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.h, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.h, &block);
+        self.h.iter().map(|w| format!("{w:08x}")).collect()
+    }
 }
 
 #[cfg(test)]

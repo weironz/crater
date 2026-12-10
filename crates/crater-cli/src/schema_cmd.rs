@@ -59,13 +59,19 @@ fn default_path() -> PathBuf {
 }
 
 /// 蓝图里该写的 $schema 路径:相对蓝图所在目录,便于文件被搬走后仍然指得对。
+/// 相对路径统一用 `/` 分隔,兼容 Windows 上的 yaml-language-server。
 fn display_ref(schema: &Path, blueprint: Option<&Path>) -> String {
+    let to_posix = |p: &Path| p.display().to_string().replace('\\', "/");
     let Some(bp_dir) = blueprint.and_then(Path::parent) else {
-        return schema.display().to_string();
+        return if schema.is_relative() {
+            to_posix(schema)
+        } else {
+            schema.display().to_string()
+        };
     };
     let abs = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     match abs(schema).strip_prefix(abs(bp_dir)) {
-        Ok(rel) => rel.display().to_string(),
+        Ok(rel) => to_posix(rel),
         // 不在蓝图目录下就给绝对路径 —— 猜一串 ../.. 更容易出错。
         Err(_) => abs(schema).display().to_string(),
     }
