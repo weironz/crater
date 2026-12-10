@@ -16,10 +16,14 @@ env:
 # 才能正确"的约定,而它被忘过一次(D-126)。这里再写一份就是第二处事实来源。
 
 jobs:
-  # ── 发版前先跑测试 ──
+  # ── 发版前先跑测试(Linux + Windows 双平台) ──
   # 发一个没跑过测试的版本,等于把验证成本推给下游。
   test:
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -31,6 +35,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: clippy,rustfmt
+          cache-key: test-${{ matrix.os }}
           rustflags: "-D warnings"
 
       # clippy 是上面那道门禁看不见的另一半:RUSTFLAGS 的 `-D warnings` 只管
@@ -65,11 +70,30 @@ jobs:
         include:
           # ubuntu-22.04 = glibc 2.35 基线,比 24.04 覆盖更广的发行版。
           - runner: ubuntu-22.04
+            os: linux
             arch: amd64
             target: x86_64-unknown-linux-musl
+            bin: crater
           - runner: ubuntu-22.04-arm
+            os: linux
             arch: arm64
             target: aarch64-unknown-linux-musl
+            bin: crater
+          - runner: macos-14
+            os: macos
+            arch: macos-arm64
+            target: aarch64-apple-darwin
+            bin: crater
+          - runner: macos-15-intel
+            os: macos
+            arch: macos-amd64
+            target: x86_64-apple-darwin
+            bin: crater
+          - runner: windows-latest
+            os: windows
+            arch: windows-amd64
+            target: x86_64-pc-windows-msvc
+            bin: crater.exe
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -81,43 +105,56 @@ jobs:
           rustflags: "-D warnings"   # 零警告门禁,同 test job
 
       - name: 装 musl 工具链
+        if: matrix.os == 'linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: 构建
         run: cargo build --release --locked --target ${{ matrix.target }} -p crater-cli
 
-      - name: 自检(装出来的东西真能跑,且真的是静态的)
+      - name: 自检(装出来的东西真能跑,Linux 侧校验静态链接)
+        shell: bash
         run: |
-          BIN=target/${{ matrix.target }}/release/crater
-          $BIN --version
-          $BIN types >/dev/null
-          # 静态是这次改动的全部意义 —— 退回动态链接要当场红,而不是
-          # 等到有人把它拷到别的机器上才发现跑不起来。
-          #
-          # 两种措辞都算数:x86_64 出的是 `static-pie linked`,aarch64 出的是
-          # `statically linked`(非 PIE)。只认前一种会把好好的 arm 产物判成失败。
-          # 真正要拒的是动态链接,直接证据是**有没有 INTERP 段**。
-          file "$BIN"
-          if readelf -l "$BIN" | grep -q INTERP; then
-            echo "::error::不是静态链接(存在 INTERP 段,依赖动态链接器)"; exit 1
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          "$BIN" --version
+          "$BIN" types >/dev/null
+          if [ "${{ matrix.os }}" = "linux" ]; then
+            # 静态是 Linux 产物的全部意义 —— 退回动态链接要当场红。
+            # 真正要拒的是动态链接,直接证据是**有没有 INTERP 段**。
+            file "$BIN"
+            if readelf -l "$BIN" | grep -q INTERP; then
+              echo "::error::不是静态链接(存在 INTERP 段,依赖动态链接器)"; exit 1
+            fi
           fi
 
       - name: 打包
+        shell: bash
         run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/crater dist/crater-${{ matrix.arch }}
-          strip dist/crater-${{ matrix.arch }} || true
-          # 解包出来就叫 crater,不带架构后缀 —— 下载的人不该再改名。
-          tar -czf crater-${{ matrix.target }}.tar.gz \
-            --transform 's|^crater-${{ matrix.arch }}$|crater|' \
-            -C dist crater-${{ matrix.arch }}
+          mkdir -p dist pkg out
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/crater-${{ matrix.arch }}.exe"
+          else
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/crater-${{ matrix.arch }}"
+          fi
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "pkg/${{ matrix.bin }}"
+          if [ "${{ matrix.os }}" = "linux" ]; then
+            strip "dist/crater-${{ matrix.arch }}" || true
+            strip "pkg/${{ matrix.bin }}" || true
+          fi
+          # 解包出来就叫 crater / crater.exe,不带架构后缀 —— 下载的人不该再改名。
+          tar -czf "out/crater-${{ matrix.target }}.tar.gz" -C pkg "${{ matrix.bin }}"
+
+      - name: 打包 Windows ZIP(供 install.ps1 与原生下载使用)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "pkg/${{ matrix.bin }}" -DestinationPath "out/crater-${{ matrix.target }}.zip" -Force
 
       - uses: actions/upload-artifact@v4
         with:
           name: crater-${{ matrix.arch }}
           path: |
-            dist/crater-${{ matrix.arch }}
-            crater-${{ matrix.target }}.tar.gz
+            dist/*
+            out/*
           retention-days: 7
 
   # ── GitHub Release ──
@@ -148,9 +185,9 @@ jobs:
       - name: 汇总产物与摘要
         run: |
           mkdir -p release
-          find artifacts -name '*.tar.gz' -exec cp {} release/ \;
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} release/ \;
           cd release
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum *.tar.gz *.zip > SHA256SUMS
           cat SHA256SUMS
 
       - name: 发布

@@ -1,5 +1,7 @@
 # crater 常用入口。`just` 不带参数 = 列出全部配方。
 
+set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
+
 # ~/.cargo/config.toml 配了 -fuse-ld=mold(D-079 提速),但没装 mold 的机器
 # 会直接链接失败。空 RUSTFLAGS 覆盖掉它:装了 mold 想要提速,删这行即可。
 export RUSTFLAGS := ""
@@ -13,6 +15,7 @@ export RUSTFLAGS := ""
 # 想拿库里的蓝图,复制一份过去,而不是就地改。
 #
 # 一键拉起 UI(默认 127.0.0.1:8899,工作区 ~/crater)
+[unix]
 ui port="8899" bind="127.0.0.1" workspace="~/crater":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -21,9 +24,78 @@ ui port="8899" bind="127.0.0.1" workspace="~/crater":
     cargo build --release -p crater-cli
     ./target/release/crater ui --bind {{bind}} --port {{port}} --workspace "$WS"
 
+# 一键拉起 UI(Windows 默认 127.0.0.1:8899,工作区 %USERPROFILE%\crater)
+[windows]
+ui port="8899" bind="127.0.0.1" workspace="":
+    $ws = if ("{{workspace}}" -ne "") { "{{workspace}}" } else { Join-Path $env:USERPROFILE "crater" }; \
+    New-Item -ItemType Directory -Force $ws | Out-Null; \
+    cargo build --release -p crater-cli; \
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    .\target\release\crater.exe ui --bind {{bind}} --port {{port}} --workspace $ws
+
 # release 构建
 build:
     cargo build --release
+
+# 构建 Windows 二进制并打包 dist/crater-<target>.{zip,tar.gz} + SHA256SUMS.windows
+[windows]
+build-windows target="x86_64-pc-windows-msvc":
+    $ErrorActionPreference = 'Stop'; \
+    $target = "{{target}}"; \
+    $arch = if ($target -like 'aarch64-*') { 'arm64' } else { 'amd64' }; \
+    cargo build --release --target $target -p crater-cli; \
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    $bin = "target\$target\release\crater.exe"; \
+    & $bin --version; \
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    New-Item -ItemType Directory -Force dist | Out-Null; \
+    $pkg = Join-Path dist ".pkg-$target"; \
+    if (Test-Path $pkg) { Remove-Item -Recurse -Force $pkg }; \
+    New-Item -ItemType Directory -Force $pkg | Out-Null; \
+    Copy-Item $bin "dist\crater-windows-$arch.exe" -Force; \
+    Copy-Item $bin (Join-Path $pkg "crater.exe") -Force; \
+    $zip = "dist\crater-$target.zip"; \
+    $tgz = "dist\crater-$target.tar.gz"; \
+    Compress-Archive -Path (Join-Path $pkg "crater.exe") -DestinationPath $zip -Force; \
+    tar.exe -czf $tgz -C $pkg crater.exe; \
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    Remove-Item -Recurse -Force $pkg; \
+    $sums = @($zip, $tgz) | ForEach-Object { $h = (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(); "$h  $(Split-Path $_ -Leaf)" }; \
+    Set-Content -Path "dist\SHA256SUMS.windows" -Value $sums -Encoding Ascii; \
+    Write-Host "OK -> dist\crater-windows-$arch.exe, $zip, $tgz"
+
+# 从 Linux/macOS 交叉构建 Windows 二进制(优先 cargo-xwin → msvc,其次 cargo-zigbuild/mingw → gnu)
+[unix]
+build-windows target="x86_64-pc-windows-msvc":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    TARGET="{{target}}"
+    ARCH=$(echo "$TARGET" | grep -q '^aarch64-' && echo "arm64" || echo "amd64")
+    if [[ "$TARGET" == *-msvc ]]; then
+        command -v cargo-xwin >/dev/null || {
+            echo "交叉构建 $TARGET 需要 cargo-xwin(cargo install cargo-xwin),或改用: just build-windows x86_64-pc-windows-gnu" >&2
+            exit 1
+        }
+        rustup target add "$TARGET" >/dev/null
+        cargo xwin build --release --target "$TARGET" -p crater-cli
+    else
+        rustup target add "$TARGET" >/dev/null
+        if command -v cargo-zigbuild >/dev/null; then
+            cargo zigbuild --release --target "$TARGET" -p crater-cli
+        else
+            cargo build --release --target "$TARGET" -p crater-cli
+        fi
+    fi
+    BIN="target/${TARGET}/release/crater.exe"
+    mkdir -p dist "dist/.pkg-${TARGET}"
+    cp "$BIN" "dist/crater-windows-${ARCH}.exe"
+    cp "$BIN" "dist/.pkg-${TARGET}/crater.exe"
+    tar -czf "dist/crater-${TARGET}.tar.gz" -C "dist/.pkg-${TARGET}" crater.exe
+    if command -v zip >/dev/null; then
+        (cd "dist/.pkg-${TARGET}" && zip -q "../crater-${TARGET}.zip" crater.exe)
+    fi
+    rm -rf "dist/.pkg-${TARGET}"
+    echo "OK -> dist/crater-windows-${ARCH}.exe & dist/crater-${TARGET}.*"
 
 # 全量测试
 test:
@@ -40,6 +112,7 @@ test:
 # 后面这份 —— 少写后面那份,闸门就只剩个名字。
 #
 # 跟着 build/test 一起用 --release:同一份依赖产物,不为 lint 再编一遍 dev。
+[unix]
 check:
     # fmt 最先:它最快,而且排版一乱后面两道门的输出就难读了。
     # `--check` 只报不改 —— 闸门不该偷偷改你的代码然后说自己通过了。
@@ -48,15 +121,43 @@ check:
     RUSTFLAGS="-D warnings" cargo build --release --all-targets
     RUSTFLAGS="-D warnings" cargo test --release
 
+# 提交前自检(Windows 原生:零警告 + 全量测试)
+[windows]
+check:
+    cargo fmt --all --check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    $env:RUSTFLAGS = ''; cargo clippy --workspace --all-targets --release -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    $env:RUSTFLAGS = '-D warnings'; cargo build --release --all-targets; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    $env:RUSTFLAGS = '-D warnings'; cargo test --release; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 # 用 install 而不是 cp:它一步做完权限设置,且**先写再原子替换**,
 # 不会像 cp 那样在覆盖正在运行的二进制时撞上 ETXTBSY。
 #
 # 构建 CLI 并装到 /usr/local/bin(需要 sudo)
+[unix]
 app:
     cargo build --release -p crater-cli
     sudo install -m 0755 target/release/crater /usr/local/bin/crater
     @echo "已安装 → $(command -v crater)"
     @crater --version
+
+# 构建 CLI 并装到 %USERPROFILE%\.local\bin\crater.exe(无需管理员)
+[windows]
+app prefix="":
+    $ErrorActionPreference = 'Stop'; \
+    cargo build --release -p crater-cli; \
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    $dir = if ("{{prefix}}" -ne "") { "{{prefix}}" } else { Join-Path $env:USERPROFILE ".local\bin" }; \
+    New-Item -ItemType Directory -Force $dir | Out-Null; \
+    $dest = Join-Path $dir "crater.exe"; \
+    $tmp = Join-Path $dir ".crater.new.exe"; \
+    $old = Join-Path $dir "crater.exe.old"; \
+    Copy-Item "target\release\crater.exe" $tmp -Force; \
+    if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }; \
+    if (Test-Path $dest) { Move-Item $dest $old -Force }; \
+    Move-Item $tmp $dest -Force; \
+    if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }; \
+    Write-Host "已安装 -> $dest"; \
+    & $dest --version
 
 # 不接 traefik、不要证书、不设 token —— dev 要的是"改完立刻能点"。
 # 换端口:`just dev 9090`

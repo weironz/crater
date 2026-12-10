@@ -46,15 +46,29 @@ die() { echo "crater 安装失败:$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # ── 平台 ──────────────────────────────────────────────────────────────
-# 只发 musl 静态包:一份二进制在 glibc 与 musl 的机器上都能跑,不必按发行版
-# 分。代价是体积略大,换的是"拷过去就能用"。
+# Linux 走 musl 静态包(glibc 与 musl 机器通用);macOS 走原生 darwin 包。
+# Windows 请使用 scripts/install.ps1。
 os=$(uname -s)
-[ "$os" = "Linux" ] || die "目前只发 Linux(检测到 $os)。别的平台请从源码构建:cargo install --path crates/crater-cli"
+arch=$(uname -m)
 
-case "$(uname -m)" in
-    x86_64|amd64)  target="x86_64-unknown-linux-musl" ;;
-    aarch64|arm64) target="aarch64-unknown-linux-musl" ;;
-    *) die "不支持的架构 $(uname -m)(有 x86_64 与 aarch64)" ;;
+case "$os" in
+    Linux)
+        case "$arch" in
+            x86_64|amd64)  target="x86_64-unknown-linux-musl" ;;
+            aarch64|arm64) target="aarch64-unknown-linux-musl" ;;
+            *) die "不支持的 Linux 架构 $arch(有 x86_64 与 aarch64)" ;;
+        esac
+        ;;
+    Darwin)
+        case "$arch" in
+            x86_64|amd64)  target="x86_64-apple-darwin" ;;
+            aarch64|arm64) target="aarch64-apple-darwin" ;;
+            *) die "不支持的 macOS 架构 $arch(有 x86_64 与 arm64)" ;;
+        esac
+        ;;
+    *)
+        die "不支持的平台 $os。Windows 请使用 scripts/install.ps1;其他平台请从源码构建:cargo install --path crates/crater-cli"
+        ;;
 esac
 
 have curl || have wget || die "需要 curl 或 wget"
