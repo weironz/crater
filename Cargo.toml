@@ -3,8 +3,8 @@ resolver = "2"
 members = ["crates/crater-core", "crates/crater-cli", "crates/crater-ir"]
 
 # Dev-build speed (D-079): cut debug-info volume (codegen + linker handle far less
-# data) while keeping backtraces; deps get no debug info at all 鈥?we never step
-# into them 鈥?shrinking the link further. Pair with mold (.cargo/config.toml).
+# data) while keeping backtraces; deps get no debug info at all 閳?we never step
+# into them 閳?shrinking the link further. Pair with mold (.cargo/config.toml).
 [profile.dev]
 debug = "line-tables-only"
 split-debuginfo = "unpacked"
@@ -12,9 +12,9 @@ split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 debug = false
 
-# Release = the SHIPPED binary (also pushed to targets in agent mode), so浼樺寲浣撶Н:
-# strip 绗﹀彿 + 璺?crate LTO + 鍗?codegen 鍗曞厓 + panic=abort(鍘?unwind 琛?銆?
-# 100MB debug 鈫?~涓€浜屽崄 MB銆傛瀯寤鸿緝鎱?涓€娆℃€?銆?
+# Release = the SHIPPED binary (also pushed to targets in agent mode), so娴兼ê瀵叉担鎾缎?
+# strip 缁楋箑褰?+ 鐠?crate LTO + 閸?codegen 閸楁洖鍘?+ panic=abort(閸?unwind 鐞?閵?
+# 100MB debug 閳?~娑撯偓娴滃苯宕?MB閵嗗倹鐎楦跨窛閹?娑撯偓濞嗏剝鈧?閵?
 [profile.release]
 opt-level = "s"
 lto = "thin"
@@ -23,7 +23,7 @@ strip = true
 panic = "abort"
 
 [workspace.package]
-version = "0.3.5"
+version = "0.3.6"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/weironz/crater"
@@ -36,9 +36,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "ne
 async-trait = "0.1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-clap = { version = "4", features = ["derive", "env"] }   # env: --workspace 鍙敤 CRATER_WORKSPACE 缁?
+clap = { version = "4", features = ["derive", "env"] }   # env: --workspace 閸欘垳鏁?CRATER_WORKSPACE 缂?
 russh = "0.45"             # M1: SSH executor (pure Rust; API pinned to 0.45.x)
-russh-sftp = "4.0"         # 娴佸紡 SFTP 涓婁紶/鎷夊洖 (涓?russh channel.into_stream() 鐩磋繛)
+russh-sftp = "4.0"         # 濞翠礁绱?SFTP 娑撳﹣绱?閹峰娲?(娑?russh channel.into_stream() 閻╃绻?
 base64 = "0.22"            # M1: push rendered files to target via base64
 minijinja = "2"            # D-075: template-layer rendering (declarative iteration)
 # M2: offline bundle build/deploy + M4 AI (reqwest shared)
