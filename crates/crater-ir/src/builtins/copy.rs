@@ -517,4 +517,37 @@ mod tests {
         );
         assert!(ctx.calls().is_empty());
     }
+
+    #[test]
+    fn copy_omitting_owner_leaves_transport_ownership_while_explicit_owner_overrides() {
+        let ctx = FakeCtx::new().on("chmod", 0, "");
+        let a = args(&[
+            ("dest", "/root/app.conf"),
+            ("content", "ok"),
+            ("mode", "0600"),
+        ]);
+        Copy.apply(&ctx, &a, &Change::Create(vec![])).unwrap();
+        assert!(
+            !ctx.calls().iter().any(|c| c.text().starts_with("chown")),
+            "without explicit owner/group, copy must keep transport (--become-user) ownership: {:?}",
+            ctx.calls()
+        );
+
+        let ctx2 = FakeCtx::new().on("chown", 0, "").on("chmod", 0, "");
+        let a2 = args(&[
+            ("dest", "/root/app.conf"),
+            ("content", "ok"),
+            ("owner", "www-data"),
+            ("group", "adm"),
+            ("mode", "0640"),
+        ]);
+        Copy.apply(&ctx2, &a2, &Change::Create(vec![])).unwrap();
+        assert!(
+            ctx2.calls()
+                .iter()
+                .any(|c| c.text() == "chown 'www-data:adm' '/root/app.conf'"),
+            "explicit owner/group must override transport ownership: {:?}",
+            ctx2.calls()
+        );
+    }
 }

@@ -43,7 +43,7 @@ impl MirrorConfig {
 
     fn try_file(path: &std::path::Path) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?;
-        serde_yaml::from_str(&text).ok()
+        serde_yaml::from_str(crate::spec::strip_utf8_bom(&text)).ok()
     }
 }
 

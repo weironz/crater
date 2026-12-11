@@ -149,7 +149,7 @@ fn classify(p: &Path) -> &'static str {
     let Ok(text) = std::fs::read_to_string(p) else {
         return "other";
     };
-    match serde_yaml::from_str::<serde_yaml::Value>(&text) {
+    match serde_yaml::from_str::<serde_yaml::Value>(crater_core::spec::strip_utf8_bom(&text)) {
         Ok(v) if crate::ui_app::is_app_value(&v) => "app",
         Ok(v) if v.get("inventory").is_some() => "inventory",
         _ => "other",

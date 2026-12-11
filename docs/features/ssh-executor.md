@@ -50,11 +50,15 @@ crater cp --host <host> --password <pw> --src ./local.bin --dst /usr/local/bin/t
 ```
 `cp` 推完会回显远端/本地 sha256 比对，确认一致。（原名 `crater push`，已更名为 `cp`——`push` 让给镜像推送，见 [images-registry.md](images-registry.md)。）
 
-凭据也可用环境变量免传 `--password`：
+凭据也可用环境变量免传 `--password`（`apply`/`plan`/`verify`/`destroy`/`run`/`cp`/`fetch`/`doctor` 等所有 SSH 子命令统一绑定 `CRATER_SSH_PASSWORD`，`become` 提权可绑定 `CRATER_BECOME_PASSWORD`）：
 ```bash
 export CRATER_SSH_PASSWORD=<pw>
-crater run --host <host> -- "hostname"
+crater apply -f blueprint.yaml --host <host> --user ubuntu --strict-host-key --become
 ```
+
+- **`--become` 落盘属主收敛**：`crater cp --become` 与蓝图 `copy`（未显式覆盖 `owner`/`group` 时）把 `/tmp/.crater-stage-*` 原子搬运到目标路径前，统一通过 `chown "$(id -u):$(id -g)"` 将文件属主收敛为 `--become-user` 及其主组。
+- **Windows UTF-8 BOM 兼容**：读取 YAML 蓝图 / stack / inventory 与 OpenSSH `known_hosts`、`--ssh-config` 前自动剥离前导 UTF-8 BOM（`\u{feff}`），不修改原始 `known_hosts` 文件。
+- **可选 `--ssh-config <FILE>`（直连子集）**：支持 `Host`/`HostName`/`User`/`Port`/`IdentityFile`/`UserKnownHostsFile`/`StrictHostKeyChecking`/`ServerAliveInterval`/`ServerAliveCountMax`/`PasswordAuthentication`/`PubkeyAuthentication` 及无跳转副作用指令（命令行显式 `--user`/`--port`/`--key`/`--known-hosts`/`--strict-host-key` 优先且不可降级）；匹配区块包含 `ProxyJump`/`ProxyCommand`/`Match`/`Include`/端口转发/证书/`ControlMaster`/未知指令时显式报行号失败，不做静默忽略。
 
 ## 验证（真机）
 

@@ -692,14 +692,16 @@ enum Cmd {
         /// 或者去这台机器上收诊断信息
         #[arg(long)]
         host: Option<String>,
-        #[arg(long, default_value = "root")]
-        user: String,
-        #[arg(long, env = "CRATER_SSH_PASSWORD")]
+        #[arg(long, value_name = "USER")]
+        user: Option<String>,
+        #[arg(long, env = "CRATER_SSH_PASSWORD", hide_env_values = true)]
         password: Option<String>,
         #[arg(long, value_name = "FILE")]
         key: Option<PathBuf>,
-        #[arg(long, default_value_t = 22)]
-        port: u16,
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+        #[arg(long, value_name = "FILE")]
+        ssh_config: Option<PathBuf>,
         #[arg(long, env = "CRATER_KNOWN_HOSTS", value_name = "FILE")]
         known_hosts: Option<PathBuf>,
         #[arg(long)]
@@ -708,7 +710,12 @@ enum Cmd {
         become_root: bool,
         #[arg(long, default_value = "root", value_name = "USER")]
         become_user: String,
-        #[arg(long, env = "CRATER_BECOME_PASSWORD", value_name = "PASS")]
+        #[arg(
+            long,
+            env = "CRATER_BECOME_PASSWORD",
+            hide_env_values = true,
+            value_name = "PASS"
+        )]
         become_password: Option<String>,
     },
     /// 在目标机上跑一条临时命令
@@ -1664,6 +1671,7 @@ async fn run_main() -> Result<()> {
             password,
             key,
             port,
+            ssh_config,
             known_hosts,
             strict_host_key,
             become_root,
@@ -1676,6 +1684,7 @@ async fn run_main() -> Result<()> {
                 password,
                 key,
                 port,
+                ssh_config,
                 known_hosts,
                 strict_host_key,
                 become_root,
@@ -1721,14 +1730,15 @@ async fn run_adhoc(
 
 async fn push_file(conn: &SshConnOpts, src: &Path, dst: &str, chmod: Option<String>) -> Result<()> {
     let meta = std::fs::metadata(src).map_err(|e| anyhow!("stat {}: {e}", src.display()))?;
+    let host = conn.resolved_host()?;
     println!(
         "Pushing {} ({} bytes) -> {}@{}:{dst} ...",
         src.display(),
         meta.len(),
-        conn.user,
-        conn.host
+        host.user,
+        host.address
     );
-    let exec = conn.connect().await?;
+    let exec = crate::target::connect_ssh_host(&host).await?;
     exec.put_file(src, dst).await?;
     if let Some(mode) = chmod {
         let out = exec
@@ -1759,13 +1769,14 @@ async fn fetch_file_cmd(
     chmod: Option<String>,
     verify: bool,
 ) -> Result<()> {
+    let host = conn.resolved_host()?;
     println!(
         "Fetching {}@{}:{src} -> {} ...",
-        conn.user,
-        conn.host,
+        host.user,
+        host.address,
         dst.display()
     );
-    let exec = conn.connect().await?;
+    let exec = crate::target::connect_ssh_host(&host).await?;
     exec.fetch_file(src, dst).await?;
     #[cfg(unix)]
     if let Some(mode) = chmod {
@@ -2057,5 +2068,51 @@ mod help_tests {
         let rendered = cmd.render_help().to_string();
         assert!(rendered.contains("命令:"), "分组清单没渲染出来");
         assert!(rendered.contains("crater <命令>"), "usage 行没渲染出来");
+    }
+
+    /// Every SSH subcommand accepting `--password` must bind `CRATER_SSH_PASSWORD`
+    /// and hide env values in `--help` so secrets never have to pass via argv
+    /// and never leak in help output.
+    #[test]
+    fn all_ssh_password_subcommands_bind_crater_ssh_password_env() {
+        let cmd = Cli::command();
+        let expected_ssh_cmds = [
+            "apply",
+            "plan",
+            "verify",
+            "destroy",
+            "procedure",
+            "facts",
+            "prepare",
+            "gc",
+            "install",
+            "doctor",
+            "run",
+            "cp",
+            "fetch",
+        ];
+        for name in expected_ssh_cmds {
+            let sub = cmd
+                .get_subcommands()
+                .find(|s| s.get_name() == name)
+                .unwrap_or_else(|| panic!("missing subcommand `{name}`"));
+            let pw_arg = sub
+                .get_arguments()
+                .find(|a| a.get_id() == "password")
+                .unwrap_or_else(|| panic!("subcommand `{name}` missing `--password`"));
+            assert_eq!(
+                pw_arg.get_env().and_then(|v| v.to_str()),
+                Some("CRATER_SSH_PASSWORD"),
+                "subcommand `{name}` must bind CRATER_SSH_PASSWORD"
+            );
+            assert!(
+                pw_arg.is_hide_env_values_set(),
+                "subcommand `{name}` must hide CRATER_SSH_PASSWORD value in help"
+            );
+            assert!(
+                sub.get_arguments().any(|a| a.get_id() == "ssh_config"),
+                "subcommand `{name}` missing `--ssh-config`"
+            );
+        }
     }
 }

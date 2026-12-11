@@ -22,7 +22,9 @@ use crate::target::TargetOpts;
 pub fn is_stack_file(path: &Path) -> bool {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|t| serde_yaml::from_str::<serde_yaml::Value>(&t).ok())
+        .and_then(|t| {
+            serde_yaml::from_str::<serde_yaml::Value>(crater_ir::parse::strip_utf8_bom(&t)).ok()
+        })
         .map(|v| stack::is_stack(&v))
         .unwrap_or(false)
 }

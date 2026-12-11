@@ -3,18 +3,20 @@
 //! `crater create inventory` starter template.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use tracing::info;
 
 use crater_core::executor::{Executor, LocalExecutor, SshExecutor};
-use crater_core::spec::CraterSpec;
+use crater_core::spec::{CraterSpec, SshOverrides};
+use crater_core::ssh_config::{SshConfig, StrictHostKeySetting};
 
 /// The connection / target-selection six-tuple shared by every fleet command
 /// (`apply`/`delete`/`task list`/`task show`). `#[command(flatten)]` keeps each
 /// subcommand's surface identical while defining the flags + resolver once.
-#[derive(clap::Args, Clone, Debug)]
+#[derive(clap::Args, Clone)]
 pub(crate) struct TargetOpts {
     /// 机群文件(它的 `inventory:` 列出主机)—— 大机群用这个,每台可以有
     /// 各自的凭据。`crater create inventory` 生成一份骨架
@@ -24,18 +26,21 @@ pub(crate) struct TargetOpts {
     /// `--host 10.0.0.5,10.0.0.6`。既不给它也不给 `-i` 就是装在本机
     #[arg(long, value_name = "HOST")]
     pub(crate) host: Option<String>,
-    /// SSH 用户
-    #[arg(long, default_value = "root")]
-    pub(crate) user: String,
-    /// SSH 密码(与 `--key` 二选一)
-    #[arg(long)]
+    /// SSH 用户(默认 root)
+    #[arg(long, value_name = "USER")]
+    pub(crate) user: Option<String>,
+    /// SSH 密码(也可通过 `CRATER_SSH_PASSWORD` 传入;与 `--key` 二选一)
+    #[arg(long, env = "CRATER_SSH_PASSWORD", hide_env_values = true)]
     pub(crate) password: Option<String>,
     /// SSH 私钥文件(`--password` 的替代),所有 `--host` 共用
     #[arg(long, value_name = "FILE")]
     pub(crate) key: Option<PathBuf>,
-    /// SSH 端口
-    #[arg(long, default_value_t = 22)]
-    pub(crate) port: u16,
+    /// SSH 端口(默认 22)
+    #[arg(long, value_name = "PORT")]
+    pub(crate) port: Option<u16>,
+    /// 指定 OpenSSH 客户端配置文件(兼容直接连接场景:Host/HostName/User/Port/IdentityFile/UserKnownHostsFile/StrictHostKeyChecking/ServerAlive*;不支持 ProxyJump/ProxyCommand/Match/Include)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) ssh_config: Option<PathBuf>,
     /// 指定预验证的 SSH `known_hosts` 文件(也可通过 `CRATER_KNOWN_HOSTS` 设置)
     #[arg(long, env = "CRATER_KNOWN_HOSTS", value_name = "FILE")]
     pub(crate) known_hosts: Option<PathBuf>,
@@ -49,7 +54,12 @@ pub(crate) struct TargetOpts {
     #[arg(long, default_value = "root", value_name = "USER")]
     pub(crate) become_user: String,
     /// `sudo` 提权密码(也可通过 `CRATER_BECOME_PASSWORD` 传入;绝不写入日志或命令行参数)
-    #[arg(long, env = "CRATER_BECOME_PASSWORD", value_name = "PASS")]
+    #[arg(
+        long,
+        env = "CRATER_BECOME_PASSWORD",
+        hide_env_values = true,
+        value_name = "PASS"
+    )]
     pub(crate) become_password: Option<String>,
     /// 从本地文件读取 `sudo` 提权密码(与 `--become-password` 二选一)
     #[arg(long, value_name = "FILE")]
@@ -71,7 +81,7 @@ pub(crate) struct TargetOpts {
     /// `host`(默认):一台机器跑完全部资源,再下一台。排障时最顺手 ——
     /// 一台机器的来龙去脉连在一起。
     ///
-    /// `linear`:一个资源在全机群跑完,再下一个(ansible 的默认策略)。
+    /// `linear`:一个资源在全机群跑完,再下一个(ansible 的 linear)。
     /// 滚动升级时要的就是它:每一步做完立刻知道**所有机器**成没成,
     /// 而不是等最后一台跑完才发现第三步在第二台上就炸了。
     #[arg(long, value_enum, default_value_t = Strategy::Host)]
@@ -85,25 +95,56 @@ pub(crate) struct TargetOpts {
     pub(crate) serial: Option<String>,
 }
 
+impl fmt::Debug for TargetOpts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TargetOpts")
+            .field("inventory", &self.inventory)
+            .field("host", &self.host)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("key", &self.key)
+            .field("port", &self.port)
+            .field("ssh_config", &self.ssh_config)
+            .field("known_hosts", &self.known_hosts)
+            .field("strict_host_key", &self.strict_host_key)
+            .field("become_root", &self.become_root)
+            .field("become_user", &self.become_user)
+            .field(
+                "become_password",
+                &self.become_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("become_password_file", &self.become_password_file)
+            .field("closure", &self.closure)
+            .field("parallel", &self.parallel)
+            .field("limit", &self.limit)
+            .field("strategy", &self.strategy)
+            .field("serial", &self.serial)
+            .finish()
+    }
+}
+
 /// Single-host SSH connection + privilege flags shared by ad-hoc commands
 /// (`crater run`, `crater cp`, `crater fetch`).
-#[derive(clap::Args, Clone, Debug)]
+#[derive(clap::Args, Clone)]
 pub(crate) struct SshConnOpts {
     /// 目标机地址
     #[arg(long)]
     pub(crate) host: String,
-    /// SSH 用户
-    #[arg(long, default_value = "root")]
-    pub(crate) user: String,
+    /// SSH 用户(默认 root)
+    #[arg(long, value_name = "USER")]
+    pub(crate) user: Option<String>,
     /// SSH 密码(也可通过 `CRATER_SSH_PASSWORD` 传入;与 `--key` 二选一)
-    #[arg(long, env = "CRATER_SSH_PASSWORD")]
+    #[arg(long, env = "CRATER_SSH_PASSWORD", hide_env_values = true)]
     pub(crate) password: Option<String>,
     /// SSH 私钥文件(`--password` 的替代)
     #[arg(long, value_name = "FILE")]
     pub(crate) key: Option<PathBuf>,
-    /// SSH 端口
-    #[arg(long, default_value_t = 22)]
-    pub(crate) port: u16,
+    /// SSH 端口(默认 22)
+    #[arg(long, value_name = "PORT")]
+    pub(crate) port: Option<u16>,
+    /// 指定 OpenSSH 客户端配置文件(仅支持直连配置;不支持 ProxyJump/ProxyCommand/Match/Include)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) ssh_config: Option<PathBuf>,
     /// 指定预验证的 SSH `known_hosts` 文件(也可通过 `CRATER_KNOWN_HOSTS` 设置)
     #[arg(long, env = "CRATER_KNOWN_HOSTS", value_name = "FILE")]
     pub(crate) known_hosts: Option<PathBuf>,
@@ -117,22 +158,47 @@ pub(crate) struct SshConnOpts {
     #[arg(long, default_value = "root", value_name = "USER")]
     pub(crate) become_user: String,
     /// `sudo` 提权密码(也可通过 `CRATER_BECOME_PASSWORD` 传入)
-    #[arg(long, env = "CRATER_BECOME_PASSWORD", value_name = "PASS")]
+    #[arg(
+        long,
+        env = "CRATER_BECOME_PASSWORD",
+        hide_env_values = true,
+        value_name = "PASS"
+    )]
     pub(crate) become_password: Option<String>,
     /// 从本地文件读取 `sudo` 提权密码
     #[arg(long, value_name = "FILE")]
     pub(crate) become_password_file: Option<PathBuf>,
 }
 
+impl fmt::Debug for SshConnOpts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshConnOpts")
+            .field("host", &self.host)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("key", &self.key)
+            .field("port", &self.port)
+            .field("ssh_config", &self.ssh_config)
+            .field("known_hosts", &self.known_hosts)
+            .field("strict_host_key", &self.strict_host_key)
+            .field("become_root", &self.become_root)
+            .field("become_user", &self.become_user)
+            .field(
+                "become_password",
+                &self.become_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("become_password_file", &self.become_password_file)
+            .finish()
+    }
+}
+
 impl SshConnOpts {
-    /// Connect an [`SshExecutor`] honoring key/password, strict `known_hosts`,
-    /// `become`, and SSH keepalive.
-    pub(crate) async fn connect(&self) -> Result<SshExecutor> {
+    pub(crate) fn resolved_host(&self) -> Result<crater_core::spec::Host> {
         let mut host = crater_core::spec::Host {
             name: self.host.clone(),
             address: self.host.clone(),
-            user: self.user.clone(),
-            port: self.port,
+            user: self.user.clone().unwrap_or_else(|| "root".to_string()),
+            port: self.port.unwrap_or(22),
             password: self.password.clone(),
             password_file: None,
             key: self.key.clone(),
@@ -148,10 +214,29 @@ impl SshConnOpts {
             },
             roles: vec![],
             vars: BTreeMap::new(),
+            ssh_overrides: SshOverrides::default(),
         };
+        if let Some(cfg_path) = &self.ssh_config {
+            let cfg = SshConfig::from_file(&expand_tilde(cfg_path))?;
+            apply_ssh_config_to_host(
+                &cfg,
+                &mut host,
+                self.user.is_some(),
+                self.port.is_some(),
+                self.key.is_some(),
+                self.known_hosts.is_some(),
+                self.strict_host_key,
+            )?;
+        }
         let mut list = vec![host];
         resolve_secrets(&mut list)?;
-        host = list.remove(0);
+        Ok(list.remove(0))
+    }
+
+    /// Connect an [`SshExecutor`] honoring key/password, strict `known_hosts`,
+    /// `become`, `--ssh-config`, and SSH keepalive.
+    pub(crate) async fn connect(&self) -> Result<SshExecutor> {
+        let host = self.resolved_host()?;
         connect_ssh_host(&host).await
     }
 }
@@ -239,14 +324,22 @@ impl TargetOpts {
     /// 注释留在了原地(D-152)。**文档注释比代码更容易在搬家时掉队,因为
     /// 编译器不检查它**;掉队之后它比没有更糟:读的人会拿它当真。
     pub(crate) fn hosts(&self) -> Result<Vec<crater_core::spec::Host>> {
+        if self.ssh_config.is_some() && !self.has_explicit_targets() {
+            anyhow::bail!("--ssh-config 需要配合 --host <主机> 或 -i <inventory> 使用");
+        }
+        let from_inventory = self.inventory.is_some();
         let mut hosts = target_hosts(
             self.inventory.as_deref(),
             self.host.clone(),
-            &self.user,
+            self.user.as_deref().unwrap_or("root"),
             self.password.clone(),
             self.key.clone(),
-            self.port,
+            self.port.unwrap_or(22),
         )?;
+        let ssh_cfg = match &self.ssh_config {
+            Some(p) => Some(SshConfig::from_file(&expand_tilde(p))?),
+            None => None,
+        };
         // CLI flags overlay onto resolved inventory/--host targets.
         for h in &mut hosts {
             if self.known_hosts.is_some() {
@@ -267,6 +360,19 @@ impl TargetOpts {
             } else if self.become_password_file.is_some() {
                 h.become_password_file = self.become_password_file.clone();
                 h.become_password = None;
+            }
+            if let Some(cfg) = &ssh_cfg {
+                if !h.is_local() {
+                    apply_ssh_config_to_host(
+                        cfg,
+                        h,
+                        from_inventory || self.user.is_some(),
+                        from_inventory || self.port.is_some(),
+                        h.key.is_some() || self.key.is_some(),
+                        h.known_hosts.is_some() || self.known_hosts.is_some(),
+                        self.strict_host_key || h.strict_host_key == Some(true),
+                    )?;
+                }
             }
         }
         resolve_secrets(&mut hosts)?;
@@ -368,24 +474,104 @@ pub(crate) fn expand_tilde(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// Overlay parsed `--ssh-config` settings onto a `Host` while honoring CLI /
+/// inventory precedence and refusing security-weakening overrides.
+fn apply_ssh_config_to_host(
+    cfg: &SshConfig,
+    host: &mut crater_core::spec::Host,
+    user_locked: bool,
+    port_locked: bool,
+    key_locked: bool,
+    kh_locked: bool,
+    strict_locked: bool,
+) -> Result<()> {
+    let home = crater_core::store::user_home_dir();
+    let lookup = host.address.clone();
+    let resolved = cfg.resolve(&lookup, home.as_deref())?;
+
+    if let Some(ref hn) = resolved.hostname {
+        host.address = hn.clone();
+    }
+    if !user_locked {
+        if let Some(ref u) = resolved.user {
+            host.user = u.clone();
+        }
+    }
+    if !port_locked {
+        if let Some(p) = resolved.port {
+            host.port = p;
+        }
+    }
+    if !key_locked {
+        if let Some(k) = resolved.primary_identity_file() {
+            host.key = Some(k);
+        }
+    }
+    let env_kh_set = std::env::var_os("CRATER_KNOWN_HOSTS")
+        .filter(|v| !v.is_empty())
+        .is_some();
+    if !kh_locked && !env_kh_set {
+        if let Some(kh) = resolved.primary_known_hosts_file() {
+            host.known_hosts = Some(kh);
+        }
+    }
+    if !strict_locked {
+        match resolved.strict_host_key {
+            Some(StrictHostKeySetting::Strict) => {
+                host.strict_host_key = Some(true);
+                host.ssh_overrides.strict_host_key_disable = false;
+            }
+            Some(StrictHostKeySetting::AcceptNew) if host.strict_host_key.is_none() => {
+                host.strict_host_key = Some(false);
+            }
+            Some(StrictHostKeySetting::Disable) if host.strict_host_key.is_none() => {
+                host.ssh_overrides.strict_host_key_disable = true;
+            }
+            Some(StrictHostKeySetting::AcceptNew | StrictHostKeySetting::Disable) | None => {}
+        }
+    }
+    host.ssh_overrides.keepalive_interval = resolved.server_alive_interval;
+    host.ssh_overrides.keepalive_max = resolved.server_alive_count_max;
+    host.ssh_overrides.allow_password_auth = resolved.password_auth;
+    host.ssh_overrides.allow_pubkey_auth = resolved.pubkey_auth;
+    Ok(())
+}
+
 /// Build an [`SshExecutor`] for a remote host with full SSH options (auth,
-/// strict/TOFU `known_hosts`, safe `become`, and keepalive).
+/// strict/TOFU `known_hosts`, safe `become`, `--ssh-config`, and keepalive).
 pub(crate) async fn connect_ssh_host(host: &crater_core::spec::Host) -> Result<SshExecutor> {
     let auth = if let Some(keypath) = &host.key {
+        if host.ssh_overrides.allow_pubkey_auth == Some(false) {
+            anyhow::bail!(
+                "host {}: ssh_config 禁用了 PubkeyAuthentication，但当前配置了私钥认证",
+                host.name
+            );
+        }
         crater_core::executor::SshAuth::Key {
             path: expand_tilde(keypath),
             passphrase: None,
         }
     } else if let Some(pw) = host.password.as_deref().filter(|s| !s.is_empty()) {
+        if host.ssh_overrides.allow_password_auth == Some(false) {
+            anyhow::bail!(
+                "host {}: ssh_config 禁用了 PasswordAuthentication，请改用 --key 或 IdentityFile",
+                host.name
+            );
+        }
         crater_core::executor::SshAuth::Password(pw.to_string())
     } else {
         anyhow::bail!("host {} needs --password or --key", host.name)
     };
 
-    let host_key = crater_core::executor::HostKeyPolicy::from_env_and_opts(
-        host.known_hosts.as_deref().map(expand_tilde),
-        host.strict_host_key.unwrap_or(false),
-    )?;
+    let host_key =
+        if host.strict_host_key != Some(true) && host.ssh_overrides.strict_host_key_disable {
+            crater_core::executor::HostKeyPolicy::InsecureDisable
+        } else {
+            crater_core::executor::HostKeyPolicy::from_env_and_opts(
+                host.known_hosts.as_deref().map(expand_tilde),
+                host.strict_host_key.unwrap_or(false),
+            )?
+        };
     let become_cfg = if host.become_root {
         Some(crater_core::executor::BecomeConfig {
             user: host
@@ -398,11 +584,17 @@ pub(crate) async fn connect_ssh_host(host: &crater_core::spec::Host) -> Result<S
     } else {
         None
     };
-    let options = crater_core::executor::SshOptions {
+    let mut options = crater_core::executor::SshOptions {
         host_key,
         become_cfg,
         ..crater_core::executor::SshOptions::default()
     };
+    if let Some(ka) = host.ssh_overrides.keepalive_interval {
+        options.keepalive_interval = ka;
+    }
+    if let Some(max) = host.ssh_overrides.keepalive_max {
+        options.keepalive_max = max;
+    }
     SshExecutor::connect_with_options(&host.address, host.port, &host.user, &auth, options).await
 }
 
@@ -638,6 +830,7 @@ pub(crate) fn target_hosts(
                 strict_host_key: None,
                 roles: vec![],
                 vars: BTreeMap::new(),
+                ssh_overrides: SshOverrides::default(),
             })
             .collect();
         if hosts.is_empty() {
@@ -835,5 +1028,134 @@ inventory:
         assert!(spec.inventory.hosts[0].become_root);
         // Host-level override takes precedence.
         assert_eq!(spec.inventory.hosts[1].strict_host_key, Some(false));
+    }
+
+    #[test]
+    fn target_opts_and_ssh_conn_opts_debug_redact_passwords() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct W {
+            #[command(flatten)]
+            t: super::TargetOpts,
+        }
+        #[derive(clap::Parser)]
+        struct S {
+            #[command(flatten)]
+            c: super::SshConnOpts,
+        }
+        let t = W::parse_from([
+            "x",
+            "--host",
+            "192.168.10.225",
+            "--password",
+            "CliSshPw!1",
+            "--become-password",
+            "CliBecomePw!2",
+        ])
+        .t;
+        let td = format!("{t:?}");
+        assert!(!td.contains("CliSshPw!1"), "{td}");
+        assert!(!td.contains("CliBecomePw!2"), "{td}");
+        assert!(td.contains("<redacted>"));
+
+        let c = S::parse_from([
+            "x",
+            "--host",
+            "192.168.10.225",
+            "--password",
+            "ConnSshPw!3",
+            "--become-password",
+            "ConnBecomePw!4",
+        ])
+        .c;
+        let cd = format!("{c:?}");
+        assert!(!cd.contains("ConnSshPw!3"), "{cd}");
+        assert!(!cd.contains("ConnBecomePw!4"), "{cd}");
+        assert!(cd.contains("<redacted>"));
+    }
+
+    #[test]
+    fn ssh_config_resolves_host_and_cli_overrides_win() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("ssh_config");
+        let kh = d.path().join("known_hosts");
+        let key = d.path().join("id_ed25519");
+        std::fs::write(&kh, "").unwrap();
+        std::fs::write(&key, "").unwrap();
+        std::fs::write(
+            &cfg,
+            format!(
+                "\u{feff}Host prod\n\
+                   HostName 192.168.10.225\n\
+                   User ubuntu\n\
+                   Port 2222\n\
+                   IdentityFile \"{}\"\n\
+                   UserKnownHostsFile \"{}\"\n\
+                   StrictHostKeyChecking yes\n",
+                key.display(),
+                kh.display()
+            ),
+        )
+        .unwrap();
+
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct W {
+            #[command(flatten)]
+            t: super::TargetOpts,
+        }
+        let opts = W::parse_from(["x", "--host", "prod", "--ssh-config", cfg.to_str().unwrap()]).t;
+        let hs = opts.hosts().unwrap();
+        assert_eq!(hs.len(), 1);
+        assert_eq!(hs[0].name, "prod");
+        assert_eq!(hs[0].address, "192.168.10.225");
+        assert_eq!(hs[0].user, "ubuntu");
+        assert_eq!(hs[0].port, 2222);
+        assert_eq!(hs[0].key.as_deref(), Some(key.as_path()));
+        assert_eq!(hs[0].known_hosts.as_deref(), Some(kh.as_path()));
+        assert_eq!(hs[0].strict_host_key, Some(true));
+
+        // Explicit CLI --user and --port override ssh_config values.
+        let opts2 = W::parse_from([
+            "x",
+            "--host",
+            "prod",
+            "--user",
+            "ops",
+            "--port",
+            "2200",
+            "--ssh-config",
+            cfg.to_str().unwrap(),
+        ])
+        .t;
+        let hs2 = opts2.hosts().unwrap();
+        assert_eq!(hs2[0].user, "ops");
+        assert_eq!(hs2[0].port, 2200);
+    }
+
+    #[test]
+    fn ssh_config_strict_cli_flag_cannot_be_downgraded() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("ssh_config");
+        std::fs::write(&cfg, "Host p\n  StrictHostKeyChecking no\n").unwrap();
+
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct W {
+            #[command(flatten)]
+            t: super::TargetOpts,
+        }
+        let opts = W::parse_from([
+            "x",
+            "--host",
+            "p",
+            "--strict-host-key",
+            "--ssh-config",
+            cfg.to_str().unwrap(),
+        ])
+        .t;
+        let hs = opts.hosts().unwrap();
+        assert_eq!(hs[0].strict_host_key, Some(true));
+        assert!(!hs[0].ssh_overrides.strict_host_key_disable);
     }
 }

@@ -3,7 +3,15 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Strip any leading UTF-8 BOM (`\u{feff}`, commonly written by Windows
+/// PowerShell 5.1 `Out-File -Encoding utf8` / `Set-Content -Encoding UTF8`).
+pub fn strip_utf8_bom(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
 
 /// Reserved address marking a host that runs on the control machine itself
 /// (`crater apply <src>` with no `--host`/`-i`). [`Host::is_local`] detects it;
@@ -19,9 +27,13 @@ pub struct CraterSpec {
 }
 
 impl CraterSpec {
+    pub fn from_yaml_str(text: &str) -> crate::Result<Self> {
+        Ok(serde_yaml::from_str(strip_utf8_bom(text))?)
+    }
+
     pub fn from_yaml_file(path: &Path) -> crate::Result<Self> {
         let text = std::fs::read_to_string(path)?;
-        Ok(serde_yaml::from_str(&text)?)
+        Self::from_yaml_str(&text)
     }
 }
 
@@ -189,7 +201,18 @@ impl Inventory {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Runtime-only SSH transport overrides populated from `--ssh-config` (never
+/// serialized into inventory YAML).
+#[derive(Debug, Clone, Default)]
+pub struct SshOverrides {
+    pub strict_host_key_disable: bool,
+    pub keepalive_interval: Option<Option<Duration>>,
+    pub keepalive_max: Option<usize>,
+    pub allow_password_auth: Option<bool>,
+    pub allow_pubkey_auth: Option<bool>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Host {
     pub name: String,
     pub address: String,
@@ -239,6 +262,34 @@ pub struct Host {
     /// (global ⊕ group ⊕ host) that apply overlays onto the task's vars.
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub ssh_overrides: SshOverrides,
+}
+
+impl fmt::Debug for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Host")
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("user", &self.user)
+            .field("port", &self.port)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("password_file", &self.password_file)
+            .field("key", &self.key)
+            .field("become_root", &self.become_root)
+            .field("become_user", &self.become_user)
+            .field(
+                "become_password",
+                &self.become_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("become_password_file", &self.become_password_file)
+            .field("known_hosts", &self.known_hosts)
+            .field("strict_host_key", &self.strict_host_key)
+            .field("roles", &self.roles)
+            .field("vars", &self.vars)
+            .field("ssh_overrides", &self.ssh_overrides)
+            .finish()
+    }
 }
 
 impl Host {
@@ -260,6 +311,7 @@ impl Host {
             strict_host_key: None,
             roles: Vec::new(),
             vars: BTreeMap::new(),
+            ssh_overrides: SshOverrides::default(),
         }
     }
 
@@ -376,9 +428,37 @@ inventory:
   hosts:
     - { name: n1, address: 192.0.2.1 }
 "#;
-        let spec: CraterSpec = serde_yaml::from_str(yaml).unwrap();
+        let spec = CraterSpec::from_yaml_str(yaml).unwrap();
         let platform = spec.inventory.platform.unwrap();
         platform.validate().unwrap();
         assert_eq!(platform.os_image(), "ubuntu:24.04");
+    }
+
+    #[test]
+    fn from_yaml_str_and_file_strip_utf8_bom() {
+        let bom_yaml =
+            "\u{feff}inventory:\n  hosts:\n    - { name: n1, address: 192.0.2.10, user: ubuntu }\n";
+        let spec = CraterSpec::from_yaml_str(bom_yaml).unwrap();
+        assert_eq!(spec.inventory.hosts.len(), 1);
+        assert_eq!(spec.inventory.hosts[0].name, "n1");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inv.yaml");
+        std::fs::write(&path, bom_yaml.as_bytes()).unwrap();
+        let from_disk = CraterSpec::from_yaml_file(&path).unwrap();
+        assert_eq!(from_disk.inventory.hosts[0].user, "ubuntu");
+    }
+
+    #[test]
+    fn host_debug_redacts_ssh_and_become_passwords() {
+        let h = Host {
+            password: Some("SshPass!99".into()),
+            become_password: Some("SudoPass!88".into()),
+            ..Host::local()
+        };
+        let dbg = format!("{h:?}");
+        assert!(!dbg.contains("SshPass!99"), "{dbg}");
+        assert!(!dbg.contains("SudoPass!88"), "{dbg}");
+        assert!(dbg.contains("<redacted>"));
     }
 }

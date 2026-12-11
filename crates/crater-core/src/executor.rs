@@ -382,6 +382,36 @@ pub fn verify_host_key_with_policy(
     }
 }
 
+/// Check `known_hosts` at `path`, stripping any leading UTF-8 BOM (`\xEF\xBB\xBF`
+/// often written by Windows PowerShell 5.1) into a transient file without
+/// mutating the original `known_hosts` on disk.
+fn check_known_hosts_path_bom_safe(
+    host: &str,
+    port: u16,
+    key: &russh::keys::key::PublicKey,
+    path: &Path,
+) -> Result<bool, russh::keys::Error> {
+    if let Ok(bytes) = std::fs::read(path) {
+        let mut rest = bytes.as_slice();
+        while let Some(after) = rest.strip_prefix(b"\xEF\xBB\xBF") {
+            rest = after;
+        }
+        if rest.len() != bytes.len() {
+            struct TempCleanup(PathBuf);
+            impl Drop for TempCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            let tmp = std::env::temp_dir().join(format!(".crater-kh-{}.tmp", unique_token()));
+            std::fs::write(&tmp, rest)?;
+            let _guard = TempCleanup(tmp.clone());
+            return russh::keys::check_known_hosts_path(host, port, key, &tmp);
+        }
+    }
+    russh::keys::check_known_hosts_path(host, port, key, path)
+}
+
 /// Testable core of host-key checking against an explicit `known_hosts` file.
 fn verify_host_key_at(
     host: &str,
@@ -400,7 +430,7 @@ fn verify_host_key_at(
         return false;
     }
 
-    match russh::keys::check_known_hosts_path(host, port, key, path) {
+    match check_known_hosts_path_bom_safe(host, port, key, path) {
         Ok(true) => true,
         Ok(false) if strict => {
             tracing::error!(
@@ -623,6 +653,17 @@ fn strip_prompt_marker(buf: &mut Vec<u8>, marker: &[u8]) -> usize {
     count
 }
 
+/// Build the elevated promote command that creates target parent directories,
+/// converges file ownership to `--become-user` and its primary group *before*
+/// moving into place, and atomically replaces `dest`.
+fn build_become_promote_cmd(stage: &str, dest: &str) -> String {
+    let q_stage = sh_quote(stage);
+    let q_dest = sh_quote(dest);
+    format!(
+        "mkdir -p \"$(dirname {q_dest})\" && chown \"$(id -u):$(id -g)\" {q_stage} && mv -f {q_stage} {q_dest}"
+    )
+}
+
 impl SshExecutor {
     /// Connect with a password using default options (kept for call-site stability).
     pub async fn connect(host: &str, port: u16, user: &str, password: &str) -> crate::Result<Self> {
@@ -679,10 +720,19 @@ impl SshExecutor {
             .await
             .map_err(|e| anyhow::anyhow!("ssh connect {}:{} failed: {e}", ep.host, ep.port))?;
         let authed = match &ep.auth {
-            SshAuth::Password(pw) => handle
-                .authenticate_password(&ep.user, pw)
-                .await
-                .map_err(|e| anyhow::anyhow!("ssh auth error for {}@{}: {e}", ep.user, ep.host))?,
+            SshAuth::Password(pw) => {
+                handle
+                    .authenticate_password(&ep.user, pw)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "ssh auth error for {}@{}: {}",
+                            ep.user,
+                            ep.host,
+                            redact_secret(&e.to_string(), pw)
+                        )
+                    })?
+            }
             SshAuth::Key { path, passphrase } => {
                 let key = russh::keys::load_secret_key(path, passphrase.as_deref())
                     .map_err(|e| anyhow::anyhow!("load ssh key {}: {e}", path.display()))?;
@@ -952,15 +1002,11 @@ impl SshExecutor {
                     self.exec_stream_upload(reader, &stage, true).await?;
                 }
             }
-            let promote = self
-                .run(&format!(
-                    "mkdir -p \"$(dirname {q_path})\" && mv -f {q_stage} {q_path}"
-                ))
-                .await;
+            let promote = self.run(&build_become_promote_cmd(&stage, path)).await;
             match promote {
                 Ok(out) if out.ok() => Ok(()),
                 Ok(out) => {
-                    let _ = self.exec_unprivileged(&format!("rm -f {q_stage}")).await;
+                    self.cleanup_stage_file(&q_stage).await;
                     anyhow::bail!(
                         "write_file {path}:提权落位失败(code {}):{}",
                         out.code,
@@ -968,7 +1014,7 @@ impl SshExecutor {
                     );
                 }
                 Err(e) => {
-                    let _ = self.exec_unprivileged(&format!("rm -f {q_stage}")).await;
+                    self.cleanup_stage_file(&q_stage).await;
                     Err(e)
                 }
             }
@@ -1035,6 +1081,14 @@ impl SshExecutor {
                     Ok(())
                 }
             }
+        }
+    }
+
+    async fn cleanup_stage_file(&self, q_stage: &str) {
+        let rm_cmd = format!("rm -f {q_stage}");
+        let unpriv = self.exec_unprivileged(&rm_cmd).await;
+        if !matches!(unpriv, Ok(ref o) if o.ok()) {
+            let _ = self.run(&rm_cmd).await;
         }
     }
 
@@ -1558,6 +1612,55 @@ mod tests {
     fn redact_secret_masks_all_occurrences() {
         let out = redact_secret("failed with pw=TopSecret1 and TopSecret1", "TopSecret1");
         assert_eq!(out, "failed with pw=<redacted> and <redacted>");
+    }
+
+    #[test]
+    fn strict_known_hosts_accepts_utf8_bom_without_modifying_file() {
+        let dir = std::env::temp_dir().join(format!("crater-kh-bom-{}", unique_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts");
+
+        let pinned = gen_key();
+        russh::keys::learn_known_hosts_path("192.168.10.225", 22, &pinned, &path).unwrap();
+        let body = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace('\n', "\r\n");
+        let mut bom_bytes = b"\xEF\xBB\xBF".to_vec();
+        bom_bytes.extend_from_slice(body.as_bytes());
+        std::fs::write(&path, &bom_bytes).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let policy = HostKeyPolicy::Strict { path: path.clone() };
+        assert!(verify_host_key_with_policy(
+            "192.168.10.225",
+            22,
+            &pinned,
+            &policy
+        ));
+        // Wrong key on line 1 must still be refused cleanly.
+        let other = gen_key();
+        assert!(!verify_host_key_with_policy(
+            "192.168.10.225",
+            22,
+            &other,
+            &policy
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn become_promote_cmd_converges_owner_and_group_before_move() {
+        let cmd = build_become_promote_cmd("/tmp/.crater-stage-1", "/root/app dir/run's.sh");
+        let chown_idx = cmd.find("chown \"$(id -u):$(id -g)\"").unwrap();
+        let mv_idx = cmd.find("mv -f").unwrap();
+        assert!(chown_idx < mv_idx, "must chown before mv: {cmd}");
+        assert!(
+            cmd.contains("mkdir -p \"$(dirname '/root/app dir/run'\\''s.sh')\""),
+            "{cmd}"
+        );
+        assert!(cmd.contains("'/tmp/.crater-stage-1'"), "{cmd}");
     }
 }
 

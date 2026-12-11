@@ -1757,9 +1757,8 @@ pub async fn install(
             .inventory
             .clone()
             .ok_or_else(|| anyhow::anyhow!("{} 声明了机群契约,需要 `-i <inventory>`", bp.name))?;
-        let text = std::fs::read_to_string(&inv_path)
+        let spec = crater_core::spec::CraterSpec::from_yaml_file(&inv_path)
             .with_context(|| format!("读机群 {}", inv_path.display()))?;
-        let spec: crater_core::spec::CraterSpec = serde_yaml::from_str(&text)?;
         let inv = spec.inventory;
         let mut bad = Vec::new();
         say!("机群对账({}):", inv_path.display());

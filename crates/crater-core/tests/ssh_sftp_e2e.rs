@@ -186,6 +186,7 @@ struct MockState {
     root: PathBuf,
     expected_sudo_pw: String,
     async_polls: Arc<AtomicUsize>,
+    exec_cmds: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 struct MockSshServer {
@@ -194,6 +195,7 @@ struct MockSshServer {
 
 struct PendingSudo {
     prompt: String,
+    cmd: String,
     buf: Vec<u8>,
     attempts: usize,
 }
@@ -292,6 +294,7 @@ impl server::Handler for MockClientHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let cmd = String::from_utf8_lossy(data).into_owned();
+        self.state.exec_cmds.lock().unwrap().push(cmd.clone());
         session.channel_success(channel);
 
         // 1. Prompt-driven `sudo -S -p '<PROMPT>'` simulation.
@@ -301,6 +304,7 @@ impl server::Handler for MockClientHandler {
                 channel,
                 PendingSudo {
                     prompt,
+                    cmd,
                     buf: Vec::new(),
                     attempts: 0,
                 },
@@ -361,7 +365,22 @@ impl server::Handler for MockClientHandler {
             waiter.attempts += 1;
 
             if supplied == self.state.expected_sudo_pw {
-                self.sudo_waiters.remove(&channel);
+                let pending = self.sudo_waiters.remove(&channel).unwrap();
+                // Simulate promoting `/tmp/.crater-stage-...` -> target inside mock root.
+                if let Some((stage_rel, dst_rel)) = pending.cmd.find("mv -f ").and_then(|pos| {
+                    let tail = pending.cmd[pos + "mv -f ".len()..].replace("'\\''", "'");
+                    let (stage, rest) = tail.strip_prefix('\'')?.split_once("' '")?;
+                    let (dst, _) = rest.split_once('\'')?;
+                    Some((stage.to_string(), dst.to_string()))
+                }) {
+                    let fs = FsSftpHandler::new(self.state.root.clone());
+                    let src_p = fs.resolve(&stage_rel);
+                    let dst_p = fs.resolve(&dst_rel);
+                    if let Some(parent) = dst_p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::rename(src_p, dst_p);
+                }
                 let leak_err = format!("notice: echoed {}\n", self.state.expected_sudo_pw);
                 finish_exec(session, channel, 0, b"uid=0(root)\n", leak_err.as_bytes());
             } else {
@@ -378,6 +397,7 @@ struct RunningServer {
     port: u16,
     pub_key: PublicKey,
     root: PathBuf,
+    exec_cmds: Arc<std::sync::Mutex<Vec<String>>>,
     _tmp: tempfile::TempDir,
     _task: tokio::task::JoinHandle<()>,
 }
@@ -401,8 +421,10 @@ async fn start_mock_server() -> RunningServer {
             root: root.clone(),
             expected_sudo_pw: "s3cret-sudo-pw".into(),
             async_polls: Arc::new(AtomicUsize::new(0)),
+            exec_cmds: Arc::new(std::sync::Mutex::new(Vec::new())),
         },
     };
+    let exec_cmds = srv.state.exec_cmds.clone();
     let task = tokio::spawn(async move {
         let _ = srv.run_on_socket(config, &listener).await;
     });
@@ -411,6 +433,7 @@ async fn start_mock_server() -> RunningServer {
         port,
         pub_key,
         root,
+        exec_cmds,
         _tmp: tmp,
         _task: task,
     }
@@ -569,4 +592,64 @@ async fn run_async_polls_until_completion_and_returns_output() {
     assert!(out.ok());
     assert_eq!(out.stdout, "backup completed\n");
     assert_eq!(out.stderr, "");
+}
+
+#[tokio::test]
+async fn become_put_file_and_write_file_converge_ownership_to_become_user() {
+    let srv = start_mock_server().await;
+    let d = tempfile::tempdir().unwrap();
+    let kh = pin_host_key(srv.port, &srv.pub_key, d.path());
+    // Also inject UTF-8 BOM + CRLF into known_hosts to test end-to-end SSH handshake!
+    let kh_body = std::fs::read_to_string(&kh).unwrap().replace('\n', "\r\n");
+    let mut bom_kh = b"\xEF\xBB\xBF".to_vec();
+    bom_kh.extend_from_slice(kh_body.as_bytes());
+    std::fs::write(&kh, &bom_kh).unwrap();
+
+    let auth = SshAuth::Password("test-ssh-pw".into());
+    let opts = SshOptions {
+        host_key: HostKeyPolicy::Strict { path: kh.clone() },
+        become_cfg: Some(BecomeConfig {
+            user: "deploy".into(),
+            password: Some("s3cret-sudo-pw".into()),
+        }),
+        ..Default::default()
+    };
+    let exec = SshExecutor::connect_with_options("127.0.0.1", srv.port, "ubuntu", &auth, opts)
+        .await
+        .expect("BOM known_hosts must be accepted in Strict mode");
+
+    let local_src = d.path().join("deploy.sh");
+    std::fs::write(&local_src, b"#!/bin/sh\necho ok\n").unwrap();
+    exec.put_file(&local_src, "/root/secure/deploy.sh")
+        .await
+        .expect("become put_file");
+    exec.write_file("/root/secure/inline.conf", b"token=1\n")
+        .await
+        .expect("become write_file");
+
+    assert_eq!(
+        std::fs::read_to_string(srv.root.join("root/secure/deploy.sh")).unwrap(),
+        "#!/bin/sh\necho ok\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(srv.root.join("root/secure/inline.conf")).unwrap(),
+        "token=1\n"
+    );
+
+    let cmds = srv.exec_cmds.lock().unwrap().clone();
+    let promotes: Vec<&String> = cmds
+        .iter()
+        .filter(|c| c.contains("mv -f") && c.contains("/tmp/.crater-stage-"))
+        .collect();
+    assert_eq!(promotes.len(), 2, "{cmds:?}");
+    for p in promotes {
+        assert!(p.contains("-u 'deploy'"), "must run as become_user: {p}");
+        assert!(
+            p.contains("chown \"$(id -u):$(id -g)\""),
+            "must converge owner+primary group to become_user: {p}"
+        );
+        let chown_i = p.find("chown").unwrap();
+        let mv_i = p.find("mv -f").unwrap();
+        assert!(chown_i < mv_i, "must chown before mv: {p}");
+    }
 }

@@ -148,7 +148,7 @@ pub async fn fit(Query(q): Query<FitQ>) -> Response {
                 .into_response()
         }
     };
-    let spec: crater_core::spec::CraterSpec = match serde_yaml::from_str(&text) {
+    let spec = match crater_core::spec::CraterSpec::from_yaml_str(&text) {
         Ok(s) => s,
         Err(e) => {
             return (

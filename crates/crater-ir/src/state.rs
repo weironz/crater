@@ -311,7 +311,7 @@ fn encode(r: &DeploymentRecord) -> String {
 }
 
 fn decode(text: &str) -> anyhow::Result<DeploymentRecord> {
-    let v: serde_yaml::Value = serde_yaml::from_str(text)?;
+    let v: serde_yaml::Value = serde_yaml::from_str(crate::parse::strip_utf8_bom(text))?;
     let m = v
         .as_mapping()
         .ok_or_else(|| anyhow::anyhow!("记录格式错误"))?;

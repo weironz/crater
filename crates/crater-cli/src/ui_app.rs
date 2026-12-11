@@ -39,7 +39,8 @@ pub fn is_app_value(v: &serde_yaml::Value) -> bool {
 }
 
 pub fn parse_app(path: &Path, text: &str) -> Result<AppDef, String> {
-    let v: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| format!("YAML:{e}"))?;
+    let v: serde_yaml::Value = serde_yaml::from_str(crater_core::spec::strip_utf8_bom(text))
+        .map_err(|e| format!("YAML:{e}"))?;
     let a = v.get("app").ok_or("缺少顶层 `app:`")?;
     let s = |k: &str| a.get(k).and_then(|x| x.as_str()).map(str::to_string);
     let mut params = Vec::new();
@@ -209,7 +210,8 @@ fn check_fleet(bp: &crater_ir::ir::Blueprint, inv: &Path) -> Result<Vec<String>,
         return Ok(vec![]);
     }
     let text = std::fs::read_to_string(inv).map_err(|e| e.to_string())?;
-    let v: serde_yaml::Value = serde_yaml::from_str(&text).map_err(|e| e.to_string())?;
+    let v: serde_yaml::Value = serde_yaml::from_str(crater_core::spec::strip_utf8_bom(&text))
+        .map_err(|e| e.to_string())?;
     let groups = v
         .get("inventory")
         .and_then(|i| i.get("groups"))

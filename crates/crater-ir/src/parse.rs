@@ -28,7 +28,13 @@ const STEP_KEYWORDS: &[&str] = &[
     "id", "name", "target", "when", "each", "deps", "exports", "strategy", "no_log",
 ];
 
+/// 剥离前导 UTF-8 BOM（`\u{feff}`，Windows PowerShell 5.1 默认 UTF-8 写出自带）。
+pub fn strip_utf8_bom(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
+
 pub fn blueprint_from_str(text: &str) -> Result<Blueprint> {
+    let text = strip_utf8_bom(text);
     let mut bp = parse_structure(text)?;
     assign_lines(&mut bp, &crate::loc::LineIndex::new(text));
     Ok(bp)
@@ -83,6 +89,7 @@ pub fn part_path(root: &Path, section: &str) -> PathBuf {
 
 /// 读根文件的 `parts:`,把外置节并回一个文档。
 fn merge_parts(path: &Path, text: &str) -> Result<String> {
+    let text = strip_utf8_bom(text);
     let root: Y = serde_yaml::from_str(text)?;
     let Some(m) = root.as_mapping() else {
         return Ok(text.to_string());
@@ -139,7 +146,7 @@ fn merge_parts(path: &Path, text: &str) -> Result<String> {
                 part.display()
             ))
         })?;
-        let value: Y = serde_yaml::from_str(&body)
+        let value: Y = serde_yaml::from_str(strip_utf8_bom(&body))
             .map_err(|e| Error::parse(format!("{}:{e}", part.display())))?;
         // part 文件的顶层**就是**该节的内容;不得再套一层 parts(无嵌套)。
         if let Some(pm) = value.as_mapping() {
@@ -1120,5 +1127,32 @@ mod cast_fleet_tests {
             .unwrap_err()
             .to_string();
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn blueprint_from_str_and_path_strip_utf8_bom_including_parts() {
+        // PowerShell 5.1 writes UTF-8 BOM; even when `resources:` is the first
+        // top-level key, parsing and line assignment must succeed cleanly.
+        let b = blueprint_from_str(
+            "\u{feff}resources:\n  - copy: { content: hi, dest: /tmp/a }\nname: bom-bp\n",
+        )
+        .unwrap();
+        assert_eq!(b.name, "bom-bp");
+        assert_eq!(b.resources.len(), 1);
+        assert_eq!(b.resources[0].line, Some(2));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("demo.blueprint.yaml");
+        let part = dir.path().join("demo.resources.yaml");
+        std::fs::write(&root, "\u{feff}parts: [resources]\nname: bom-parts\n").unwrap();
+        std::fs::write(
+            &part,
+            "\u{feff}- file: { path: /tmp/d, state: directory }\n",
+        )
+        .unwrap();
+        let loaded = blueprint_from_path(&root).unwrap();
+        assert_eq!(loaded.name, "bom-parts");
+        assert_eq!(loaded.resources.len(), 1);
+        assert_eq!(loaded.resources[0].ty, "file");
     }
 }

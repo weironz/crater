@@ -26,6 +26,7 @@ pub mod executor;
 pub mod os;
 pub mod source;
 pub mod spec;
+pub mod ssh_config;
 pub mod state;
 pub mod store;
 pub mod zip;

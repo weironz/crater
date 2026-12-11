@@ -398,9 +398,9 @@ fn cache_of(name: &str) -> PathBuf {
 }
 
 fn load_repos() -> Repos {
-    std::fs::read(repos_file())
+    std::fs::read_to_string(repos_file())
         .ok()
-        .and_then(|b| serde_yaml::from_slice(&b).ok())
+        .and_then(|s| serde_yaml::from_str(crater_core::spec::strip_utf8_bom(&s)).ok())
         .unwrap_or_default()
 }
 
@@ -432,8 +432,8 @@ fn write_atomically(out: &std::path::Path, bytes: &[u8]) -> Result<()> {
 
 fn load_index_file(p: &std::path::Path) -> Result<Index> {
     let text = std::fs::read_to_string(p).with_context(|| format!("读索引 {}", p.display()))?;
-    let idx: Index =
-        serde_yaml::from_str(&text).with_context(|| format!("{} 不是 crater 索引", p.display()))?;
+    let idx: Index = serde_yaml::from_str(crater_core::spec::strip_utf8_bom(&text))
+        .with_context(|| format!("{} 不是 crater 索引", p.display()))?;
     if idx.api_version != API_VERSION {
         bail!(
             "{} 的 apiVersion 是 {},本机认得的是 {API_VERSION}",

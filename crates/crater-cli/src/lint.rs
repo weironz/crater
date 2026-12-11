@@ -41,6 +41,7 @@ struct Parsed {
 /// 给同样的判断,而在健康文件上叫唤的规则会让整个 lint 输出失去可信度。
 /// 所以这里只报数,并在可外置时**提一句**有这个选项,不计入 error/warn。
 fn section_sizes(text: &str) -> Vec<(String, usize)> {
+    let text = parse::strip_utf8_bom(text);
     let mut out: Vec<(String, usize)> = Vec::new();
     let mut current: Option<String> = None;
     for line in text.lines() {
@@ -125,7 +126,7 @@ pub fn run(paths: &[PathBuf], strict: bool, json: bool, stats: bool) -> Result<(
 /// `explicit` = 用户在命令行点名的文件(而非目录扫描发现的)。点名的一定要给答复,
 /// 扫描发现的则宽容:一个仓库里绝大多数 YAML 本来就不是 blueprint。
 fn check_one(path: PathBuf, explicit: bool) -> FileReport {
-    let text = match std::fs::read_to_string(&path) {
+    let raw = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => {
             return FileReport {
@@ -134,8 +135,9 @@ fn check_one(path: PathBuf, explicit: bool) -> FileReport {
             }
         }
     };
+    let text = parse::strip_utf8_bom(&raw);
     // 旧格式先认出来,免得把"还没迁移"报成"写错了"。
-    if is_legacy_task(&text) {
+    if is_legacy_task(text) {
         return FileReport {
             path,
             outcome: Outcome::LegacyTask,
@@ -154,7 +156,7 @@ fn check_one(path: PathBuf, explicit: bool) -> FileReport {
             },
         };
     }
-    if !explicit && !looks_like_blueprint(&text) {
+    if !explicit && !looks_like_blueprint(text) {
         return FileReport {
             path,
             outcome: Outcome::NotABlueprint,

@@ -108,7 +108,8 @@ pub fn is_blueprint_file(path: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
-    let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(&text) else {
+    let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(crater_ir::parse::strip_utf8_bom(&text))
+    else {
         return false;
     };
     let Some(m) = v.as_mapping() else {

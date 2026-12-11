@@ -159,7 +159,7 @@ pub async fn inv_read(Query(q): Query<PathQ>) -> Response {
         Ok(t) => t,
         Err((c, m)) => return err(c, m),
     };
-    let spec: crater_core::spec::CraterSpec = match serde_yaml::from_str(&text) {
+    let spec = match crater_core::spec::CraterSpec::from_yaml_str(&text) {
         Ok(s) => s,
         Err(e) => return err(StatusCode::CONFLICT, format!("inventory 解析失败:{e}")),
     };
@@ -920,7 +920,7 @@ pub async fn liveness(Query(q): Query<PathQ>) -> Response {
         Ok(t) => t,
         Err((c, m)) => return err(c, m),
     };
-    let mut spec: crater_core::spec::CraterSpec = match serde_yaml::from_str(&text) {
+    let mut spec = match crater_core::spec::CraterSpec::from_yaml_str(&text) {
         Ok(s) => s,
         Err(e) => return err(StatusCode::CONFLICT, format!("inventory 解析失败:{e}")),
     };
@@ -971,7 +971,7 @@ pub async fn probe(Json(req): Json<ProbeReq>) -> Response {
         Ok(t) => t,
         Err((c, m)) => return err(c, m),
     };
-    let mut spec: crater_core::spec::CraterSpec = match serde_yaml::from_str(&text) {
+    let mut spec = match crater_core::spec::CraterSpec::from_yaml_str(&text) {
         Ok(s) => s,
         Err(e) => return err(StatusCode::CONFLICT, format!("inventory 解析失败:{e}")),
     };

@@ -640,4 +640,83 @@ resources:
         );
         assert!(err.contains("no_log"), "{err}");
     }
+
+    #[test]
+    fn failing_async_no_log_cmd_aborts_deps_and_redacts_secrets() {
+        let bp = blueprint_from_str(
+            r#"
+name: async-no-log-abort
+resources:
+  - id: async-step
+    no_log: true
+    cmd:
+      argv: [python3, /opt/secret_job.py, "--token=ARG_SECRET_777"]
+      env:
+        API_SECRET: "ENV_SECRET_888"
+      async: 600
+      poll: 5
+  - id: after-step
+    deps: [async-step]
+    copy:
+      content: "downstream-executed"
+      dest: /tmp/downstream.marker
+"#,
+        )
+        .unwrap();
+
+        let ctx = FakeCtx::new().on("secret_job.py", 2, "STDOUT_SECRET_999\n");
+
+        // 1) plan 阶段不得执行异步 cmd，且标签/差异不得泄漏敏感参数或环境变量。
+        let p = plan(&bp, &scope_from_defaults(&bp), &ctx).unwrap();
+        assert_eq!(p.items.len(), 2);
+        assert!(
+            !ctx.calls()
+                .iter()
+                .any(|c| matches!(c, crate::ctx::Call::RunAsync(_, _, _))),
+            "plan 期不得执行 async cmd: {:?}",
+            ctx.calls()
+        );
+        let item0 = &p.items[0];
+        assert!(!item0.label().contains("ARG_SECRET_777"));
+        assert!(!item0.label().contains("ENV_SECRET_888"));
+        assert!(!item0.label().contains("secret_job.py"));
+
+        // 2) converge 阶段 async cmd 返回非 0 退出码：立即中止后续 deps 步骤，且报错不泄漏敏感信息。
+        ctx.reset_log();
+        let err = converge(&bp, &scope_from_defaults(&bp), &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("async-step"), "{err}");
+        assert!(err.contains("no_log"), "{err}");
+        for secret in [
+            "ARG_SECRET_777",
+            "ENV_SECRET_888",
+            "STDOUT_SECRET_999",
+            "secret_job.py",
+        ] {
+            assert!(!err.contains(secret), "报错泄漏了 `{secret}`: {err}");
+        }
+        let calls = ctx.calls();
+        let run_idx = calls
+            .iter()
+            .position(|c| matches!(c, crate::ctx::Call::RunAsync(_, 600, 5)))
+            .unwrap_or_else(|| panic!("async-step 必须走 run_async: {calls:?}"));
+        assert_eq!(
+            ctx.written_file("/tmp/downstream.marker"),
+            None,
+            "失败后绝不能执行后续 deps 步骤: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| {
+                !matches!(c, crate::ctx::Call::Probe(_))
+                    && c.text().contains("/tmp/downstream.marker")
+            }),
+            "后续 deps 步骤不得发生写/执行操作: {calls:?}"
+        );
+        assert_eq!(
+            calls.len(),
+            run_idx + 1,
+            "async-step 失败后必须立即中止，不得继续执行任何后续操作: {calls:?}"
+        );
+    }
 }

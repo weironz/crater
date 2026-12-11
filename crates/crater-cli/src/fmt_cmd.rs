@@ -33,7 +33,7 @@ fn do_split(root: &Path, section: &str) -> Result<()> {
     }
     let before = load_shape(root)?;
     let text = std::fs::read_to_string(root).with_context(|| format!("读 {}", root.display()))?;
-    let mut doc: serde_yaml::Value = serde_yaml::from_str(&text)?;
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(parse::strip_utf8_bom(&text))?;
     let map = doc
         .as_mapping_mut()
         .ok_or_else(|| anyhow::anyhow!("蓝图顶层应是 map"))?;
@@ -92,7 +92,7 @@ fn do_split(root: &Path, section: &str) -> Result<()> {
 fn do_join(root: &Path) -> Result<()> {
     let before = load_shape(root)?;
     let text = std::fs::read_to_string(root).with_context(|| format!("读 {}", root.display()))?;
-    let doc: serde_yaml::Value = serde_yaml::from_str(&text)?;
+    let doc: serde_yaml::Value = serde_yaml::from_str(parse::strip_utf8_bom(&text))?;
     let map = doc
         .as_mapping()
         .ok_or_else(|| anyhow::anyhow!("蓝图顶层应是 map"))?;
@@ -114,7 +114,7 @@ fn do_join(root: &Path) -> Result<()> {
         let part = parse::part_path(root, section);
         let body =
             std::fs::read_to_string(&part).with_context(|| format!("读 {}", part.display()))?;
-        let value: serde_yaml::Value = serde_yaml::from_str(&body)?;
+        let value: serde_yaml::Value = serde_yaml::from_str(parse::strip_utf8_bom(&body))?;
         out.insert(serde_yaml::Value::from(section.as_str()), value);
         parts.push(part);
     }

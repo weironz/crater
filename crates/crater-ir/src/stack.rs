@@ -57,7 +57,8 @@ pub fn is_stack(v: &Yaml) -> bool {
 }
 
 pub fn from_str(text: &str) -> Result<Stack> {
-    let v: Yaml = serde_yaml::from_str(text).map_err(|e| Error::parse(format!("YAML:{e}")))?;
+    let v: Yaml = serde_yaml::from_str(crate::parse::strip_utf8_bom(text))
+        .map_err(|e| Error::parse(format!("YAML:{e}")))?;
     from_yaml(&v)
 }
 
@@ -269,5 +270,19 @@ uses:
             resolve_ref("sub/x.yaml", dir.path()).unwrap(),
             dir.path().join("sub/x.yaml")
         );
+    }
+
+    #[test]
+    fn stack_from_str_and_path_strip_utf8_bom() {
+        let bom_stack = "\u{feff}stack: bom-platform\nuses:\n  - blueprint: base\n";
+        let s = from_str(bom_stack).unwrap();
+        assert_eq!(s.name, "bom-platform");
+        assert_eq!(s.uses[0].blueprint, "base");
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bom.stack.yaml");
+        std::fs::write(&p, bom_stack).unwrap();
+        let loaded = from_path(&p).unwrap();
+        assert_eq!(loaded.name, "bom-platform");
     }
 }
