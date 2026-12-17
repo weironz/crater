@@ -16,10 +16,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use russh::keys::key::{KeyPair, PublicKey};
-use russh::server::{self, Auth, Msg, Server as _, Session};
-use russh::{Channel, ChannelId, CryptoVec};
+use russh::keys::{Algorithm, PrivateKey, PublicKey};
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _, Session};
+use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
     Data, FileAttributes, Handle, OpenFlags, SftpHandle, SftpString, Status, StatusCode,
 };
@@ -218,16 +217,23 @@ impl server::Server for MockSshServer {
     }
 }
 
-fn finish_exec(session: &mut Session, channel: ChannelId, code: u32, stdout: &[u8], stderr: &[u8]) {
+fn finish_exec(
+    session: &mut Session,
+    channel: ChannelId,
+    code: u32,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<(), russh::Error> {
     if !stdout.is_empty() {
-        session.data(channel, CryptoVec::from_slice(stdout));
+        session.data(channel, stdout.to_vec())?;
     }
     if !stderr.is_empty() {
-        session.extended_data(channel, 1, CryptoVec::from_slice(stderr));
+        session.extended_data(channel, 1, stderr.to_vec())?;
     }
-    session.exit_status_request(channel, code);
-    session.eof(channel);
-    session.close(channel);
+    session.exit_status_request(channel, code)?;
+    session.eof(channel)?;
+    session.close(channel)?;
+    Ok(())
 }
 
 /// Extract the single-quoted prompt argument after `-p '` in `sudo -S -p '...'`.
@@ -246,7 +252,6 @@ fn extract_async_dir(cmd: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-#[async_trait]
 impl server::Handler for MockClientHandler {
     type Error = russh::Error;
 
@@ -254,19 +259,19 @@ impl server::Handler for MockClientHandler {
         if user == "ubuntu" && password == "test-ssh-pw" {
             Ok(Auth::Accept)
         } else {
-            Ok(Auth::Reject {
-                proceed_with_methods: None,
-            })
+            Ok(Auth::reject())
         }
     }
 
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.channels.insert(channel.id(), channel);
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn subsystem_request(
@@ -277,13 +282,13 @@ impl server::Handler for MockClientHandler {
     ) -> Result<(), Self::Error> {
         if name == "sftp" {
             if let Some(ch) = self.channels.remove(&channel_id) {
-                session.channel_success(channel_id);
+                session.channel_success(channel_id)?;
                 let handler = FsSftpHandler::new(self.state.root.clone());
                 russh_sftp::server::run(ch.into_stream(), handler).await;
                 return Ok(());
             }
         }
-        session.channel_failure(channel_id);
+        session.channel_failure(channel_id)?;
         Ok(())
     }
 
@@ -295,11 +300,11 @@ impl server::Handler for MockClientHandler {
     ) -> Result<(), Self::Error> {
         let cmd = String::from_utf8_lossy(data).into_owned();
         self.state.exec_cmds.lock().unwrap().push(cmd.clone());
-        session.channel_success(channel);
+        session.channel_success(channel)?;
 
         // 1. Prompt-driven `sudo -S -p '<PROMPT>'` simulation.
         if let Some(prompt) = extract_sudo_prompt(&cmd) {
-            session.extended_data(channel, 1, CryptoVec::from_slice(prompt.as_bytes()));
+            session.extended_data(channel, 1, prompt.as_bytes().to_vec())?;
             self.sudo_waiters.insert(
                 channel,
                 PendingSudo {
@@ -320,19 +325,17 @@ impl server::Handler for MockClientHandler {
                 let _ = std::fs::write(local_dir.join("stdout"), b"backup completed\n");
                 let _ = std::fs::write(local_dir.join("stderr"), b"");
             }
-            finish_exec(session, channel, 0, b"4242\n", b"");
-            return Ok(());
+            return finish_exec(session, channel, 0, b"4242\n", b"");
         }
 
         // 3. Detached async poll: first poll RUNNING, second poll DONE:0.
         if cmd.contains("kill -0 4242") {
             let n = self.state.async_polls.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
-                finish_exec(session, channel, 0, b"RUNNING\n", b"");
+                return finish_exec(session, channel, 0, b"RUNNING\n", b"");
             } else {
-                finish_exec(session, channel, 0, b"DONE:0\n", b"");
+                return finish_exec(session, channel, 0, b"DONE:0\n", b"");
             }
-            return Ok(());
         }
 
         // 4. Trivial filesystem helpers (`mkdir -p`, `chmod`, `rm -rf`).
@@ -341,12 +344,10 @@ impl server::Handler for MockClientHandler {
             || cmd.starts_with("rm -rf ")
             || cmd.starts_with("rm -f ")
         {
-            finish_exec(session, channel, 0, b"", b"");
-            return Ok(());
+            return finish_exec(session, channel, 0, b"", b"");
         }
 
-        finish_exec(session, channel, 0, b"ok\n", b"");
-        Ok(())
+        finish_exec(session, channel, 0, b"ok\n", b"")
     }
 
     async fn data(
@@ -382,11 +383,11 @@ impl server::Handler for MockClientHandler {
                     let _ = std::fs::rename(src_p, dst_p);
                 }
                 let leak_err = format!("notice: echoed {}\n", self.state.expected_sudo_pw);
-                finish_exec(session, channel, 0, b"uid=0(root)\n", leak_err.as_bytes());
+                finish_exec(session, channel, 0, b"uid=0(root)\n", leak_err.as_bytes())?;
             } else {
                 // Re-emit prompt marker — client MUST abort immediately without hanging.
                 let prompt = waiter.prompt.clone();
-                session.extended_data(channel, 1, CryptoVec::from_slice(prompt.as_bytes()));
+                session.extended_data(channel, 1, prompt.into_bytes())?;
             }
         }
         Ok(())
@@ -405,8 +406,9 @@ struct RunningServer {
 async fn start_mock_server() -> RunningServer {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
-    let keypair = KeyPair::generate_ed25519().unwrap();
-    let pub_key = keypair.clone_public_key().unwrap();
+    let keypair =
+        PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).unwrap();
+    let pub_key = keypair.public_key().clone();
 
     let config = Arc::new(server::Config {
         keys: vec![keypair],
@@ -441,7 +443,7 @@ async fn start_mock_server() -> RunningServer {
 
 fn pin_host_key(port: u16, key: &PublicKey, dir: &Path) -> PathBuf {
     let kh = dir.join("known_hosts");
-    russh::keys::learn_known_hosts_path("127.0.0.1", port, key, &kh).unwrap();
+    russh::keys::known_hosts::learn_known_hosts_path("127.0.0.1", port, key, &kh).unwrap();
     kh
 }
 

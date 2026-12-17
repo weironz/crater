@@ -37,12 +37,15 @@ async-trait = "0.1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 clap = { version = "4", features = ["derive", "env"] }   # env: --workspace 閸欘垳鏁?CRATER_WORKSPACE 缂?
-russh = "0.45"             # M1: SSH executor (pure Rust; API pinned to 0.45.x)
+russh = { version = "0.65.4", default-features = false, features = ["ring", "flate2", "rsa"] }             # M1: SSH executor (pure Rust via ring)
 russh-sftp = "4.0"         # 濞翠礁绱?SFTP 娑撳﹣绱?閹峰娲?(娑?russh channel.into_stream() 閻╃绻?
 base64 = "0.22"            # M1: push rendered files to target via base64
 minijinja = "2"            # D-075: template-layer rendering (declarative iteration)
 # M2: offline bundle build/deploy + M4 AI (reqwest shared)
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+oci-client = { version = "0.19.0", default-features = false, features = ["rustls-tls-no-provider"] }
+turso = { version = "0.6.1", default-features = false, features = ["pure-rust-crypto"] }
 tar = "0.4"                # bundle packing (tar layer)
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }  # pure-Rust gzip, no C toolchain
 sha2 = "0.10"             # checksum verification

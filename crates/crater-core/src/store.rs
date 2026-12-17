@@ -1397,6 +1397,7 @@ mod net_err_tests {
 
 pub(crate) fn registry_client() -> crate::Result<oci_client::Client> {
     use oci_client::client::{ClientConfig, ClientProtocol};
+    let _ = rustls::crypto::ring::default_provider().install_default();
     // `ClientConfig::default()` 两个超时都是 `None` —— 也就是**永不超时**。
     // 一个不可达的 registry(路由不通、被防火墙黑洞掉)会让 `crater pull`
     // 无声地吊在那里,不报错、不退出。部署工具挂死比报错难查得多:报错至少

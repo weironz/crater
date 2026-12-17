@@ -116,6 +116,7 @@ fn client_with(
     connect: std::time::Duration,
     read: std::time::Duration,
 ) -> crate::Result<reqwest::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     Ok(reqwest::Client::builder()
         .user_agent(concat!("crater/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::limited(10))

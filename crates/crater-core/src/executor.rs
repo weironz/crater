@@ -1,5 +1,5 @@
 //! Command executors. Control-plane → target execution over local shell or
-//! agentless SSH/SFTP (`russh` 0.45 + `russh-sftp` 4.0).
+//! agentless SSH/SFTP (`russh` 0.65 + `russh-sftp` 4.0).
 //!
 //! Capabilities:
 //! - [`LocalExecutor`]: runs on the local machine.
@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use base64::Engine as _;
 use russh::client;
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::ChannelMsg;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
@@ -372,7 +373,7 @@ impl Default for HostKeyPolicy {
 pub fn verify_host_key_with_policy(
     host: &str,
     port: u16,
-    key: &russh::keys::key::PublicKey,
+    key: &PublicKey,
     policy: &HostKeyPolicy,
 ) -> bool {
     match policy {
@@ -388,7 +389,7 @@ pub fn verify_host_key_with_policy(
 fn check_known_hosts_path_bom_safe(
     host: &str,
     port: u16,
-    key: &russh::keys::key::PublicKey,
+    key: &PublicKey,
     path: &Path,
 ) -> Result<bool, russh::keys::Error> {
     if let Ok(bytes) = std::fs::read(path) {
@@ -413,13 +414,7 @@ fn check_known_hosts_path_bom_safe(
 }
 
 /// Testable core of host-key checking against an explicit `known_hosts` file.
-fn verify_host_key_at(
-    host: &str,
-    port: u16,
-    key: &russh::keys::key::PublicKey,
-    path: &Path,
-    strict: bool,
-) -> bool {
+fn verify_host_key_at(host: &str, port: u16, key: &PublicKey, path: &Path, strict: bool) -> bool {
     use russh::keys::Error as KeyError;
 
     if strict && !path.is_file() {
@@ -434,35 +429,37 @@ fn verify_host_key_at(
         Ok(true) => true,
         Ok(false) if strict => {
             tracing::error!(
-                "ssh: 严格校验模式拒绝未知主机 {host}:{port}(指纹 SHA256:{},未在 {} 中预验证)",
-                key.fingerprint(),
+                "ssh: 严格校验模式拒绝未知主机 {host}:{port}(指纹 {},未在 {} 中预验证)",
+                key.fingerprint(HashAlg::Sha256),
                 path.display()
             );
             false
         }
         // Unknown host (or no file yet) in AcceptNew mode → TOFU: pin it and proceed.
-        Ok(false) => match russh::keys::learn_known_hosts_path(host, port, key, path) {
-            Ok(()) => {
-                tracing::info!(
-                    "ssh: 首次连接 {host}:{port},已钉其 host key(SHA256:{},记录于 {})",
-                    key.fingerprint(),
-                    path.display()
-                );
-                true
+        Ok(false) => {
+            match russh::keys::known_hosts::learn_known_hosts_path(host, port, key, path) {
+                Ok(()) => {
+                    tracing::info!(
+                        "ssh: 首次连接 {host}:{port},已钉其 host key({},记录于 {})",
+                        key.fingerprint(HashAlg::Sha256),
+                        path.display()
+                    );
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "ssh: 无法记录 {host}:{port} 的 host key 到 {}:{e}(本次仍继续)",
+                        path.display()
+                    );
+                    true
+                }
             }
-            Err(e) => {
-                tracing::warn!(
-                    "ssh: 无法记录 {host}:{port} 的 host key 到 {}:{e}(本次仍继续)",
-                    path.display()
-                );
-                true
-            }
-        },
+        }
         Err(KeyError::KeyChanged { line }) => {
             tracing::error!(
-                "ssh: {host}:{port} 的 HOST KEY 已变化!现指纹 SHA256:{},与 {} 第 {line} 行不符 \
+                "ssh: {host}:{port} 的 HOST KEY 已变化!现指纹 {},与 {} 第 {line} 行不符 \
                  —— 可能是中间人攻击,也可能主机重装过。确认无误后更新该行再重连。",
-                key.fingerprint(),
+                key.fingerprint(HashAlg::Sha256),
                 path.display()
             );
             false
@@ -562,7 +559,7 @@ impl Default for SshOptions {
 }
 
 // ---------------------------------------------------------------------------
-// SSH executor (russh 0.45 + russh-sftp 4.0)
+// SSH executor (russh 0.65 + russh-sftp 4.0)
 // ---------------------------------------------------------------------------
 
 struct ClientHandler {
@@ -571,19 +568,21 @@ struct ClientHandler {
     policy: HostKeyPolicy,
 }
 
-#[async_trait]
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
-    // russh 0.45: the key type lives at `russh::keys::key::PublicKey`.
+    // russh 0.65: `check_server_key` receives `PublicKeyOrCertificate`.
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::key::PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
+            return Ok(false);
+        };
         Ok(verify_host_key_with_policy(
             &self.host,
             self.port,
-            server_public_key,
+            key,
             &self.policy,
         ))
     }
@@ -719,7 +718,7 @@ impl SshExecutor {
         let mut handle = client::connect(config, (ep.host.as_str(), ep.port), handler)
             .await
             .map_err(|e| anyhow::anyhow!("ssh connect {}:{} failed: {e}", ep.host, ep.port))?;
-        let authed = match &ep.auth {
+        let auth_res = match &ep.auth {
             SshAuth::Password(pw) => {
                 handle
                     .authenticate_password(&ep.user, pw)
@@ -736,15 +735,26 @@ impl SshExecutor {
             SshAuth::Key { path, passphrase } => {
                 let key = russh::keys::load_secret_key(path, passphrase.as_deref())
                     .map_err(|e| anyhow::anyhow!("load ssh key {}: {e}", path.display()))?;
+                let hash_alg = if key.algorithm().is_rsa() {
+                    handle
+                        .best_supported_rsa_hash()
+                        .await
+                        .ok()
+                        .flatten()
+                        .flatten()
+                } else {
+                    None
+                };
+                let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
                 handle
-                    .authenticate_publickey(&ep.user, Arc::new(key))
+                    .authenticate_publickey(&ep.user, key_with_alg)
                     .await
                     .map_err(|e| {
                         anyhow::anyhow!("ssh key auth error for {}@{}: {e}", ep.user, ep.host)
                     })?
             }
         };
-        if !authed {
+        if !auth_res.success() {
             anyhow::bail!(
                 "ssh authentication failed for {}@{} (check password/key)",
                 ep.user,
@@ -1474,11 +1484,14 @@ impl Executor for SshExecutor {
 mod tests {
     use super::*;
 
-    fn gen_key() -> russh::keys::key::PublicKey {
-        russh::keys::key::KeyPair::generate_ed25519()
-            .expect("ed25519 keygen")
-            .clone_public_key()
-            .expect("public half")
+    fn gen_key() -> PublicKey {
+        russh::keys::PrivateKey::random(
+            &mut russh::keys::key::safe_rng(),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .expect("ed25519 keygen")
+        .public_key()
+        .clone()
     }
 
     /// D-094 TOFU round-trip: unknown host → pinned (file written) → match;
@@ -1524,7 +1537,13 @@ mod tests {
 
         // Pre-populate with a different host (with Windows CRLF line endings).
         let pinned_other_host = gen_key();
-        russh::keys::learn_known_hosts_path("192.0.2.10", 22, &pinned_other_host, &path).unwrap();
+        russh::keys::known_hosts::learn_known_hosts_path(
+            "192.0.2.10",
+            22,
+            &pinned_other_host,
+            &path,
+        )
+        .unwrap();
         let crlf = std::fs::read_to_string(&path)
             .unwrap()
             .replace('\n', "\r\n");
@@ -1621,7 +1640,8 @@ mod tests {
         let path = dir.join("known_hosts");
 
         let pinned = gen_key();
-        russh::keys::learn_known_hosts_path("192.168.10.225", 22, &pinned, &path).unwrap();
+        russh::keys::known_hosts::learn_known_hosts_path("192.168.10.225", 22, &pinned, &path)
+            .unwrap();
         let body = std::fs::read_to_string(&path)
             .unwrap()
             .replace('\n', "\r\n");
