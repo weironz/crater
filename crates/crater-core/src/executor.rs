@@ -57,10 +57,136 @@ impl CmdOutput {
     }
 }
 
+/// Which standard stream produced a streamed line in [`Executor::run_streaming`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// Remove all occurrences of `marker` bytes from `buf`, returning how many
+/// occurrences were found.
+fn strip_prompt_marker(buf: &mut Vec<u8>, marker: &[u8]) -> usize {
+    if marker.is_empty() || buf.len() < marker.len() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut out = Vec::with_capacity(buf.len());
+    let mut i = 0usize;
+    while i < buf.len() {
+        if i + marker.len() <= buf.len() && &buf[i..i + marker.len()] == marker {
+            count += 1;
+            i += marker.len();
+        } else {
+            out.push(buf[i]);
+            i += 1;
+        }
+    }
+    if count > 0 {
+        *buf = out;
+    }
+    count
+}
+
+type LineCallback<'cb> = &'cb mut (dyn for<'a> FnMut(OutputStream, &'a str) + Send);
+
+fn emit_complete_lines(stream: OutputStream, text: &str, on_line: LineCallback<'_>) {
+    for line in text.lines() {
+        on_line(stream, line);
+    }
+}
+
+/// Byte-buffered line accumulator preserving multi-byte UTF-8 boundaries,
+/// stripping optional `become` prompt markers before line dispatch, and
+/// redacting secrets from streamed lines and final output.
+struct StreamAccumulator {
+    stream: OutputStream,
+    pending: Vec<u8>,
+    full: Vec<u8>,
+}
+
+impl StreamAccumulator {
+    fn new(stream: OutputStream) -> Self {
+        Self {
+            stream,
+            pending: Vec::new(),
+            full: Vec::new(),
+        }
+    }
+
+    fn emit_line(
+        &self,
+        raw_line: &[u8],
+        secret: Option<&str>,
+        on_line: &mut Option<LineCallback<'_>>,
+    ) {
+        if let Some(cb) = on_line.as_mut() {
+            let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            let decoded = String::from_utf8_lossy(trimmed);
+            match secret {
+                Some(pw) if !pw.is_empty() => {
+                    let redacted = redact_secret(&decoded, pw);
+                    cb(self.stream, &redacted);
+                }
+                _ => cb(self.stream, &decoded),
+            }
+        }
+    }
+
+    fn push(
+        &mut self,
+        chunk: &[u8],
+        marker: Option<&[u8]>,
+        secret: Option<&str>,
+        on_line: &mut Option<LineCallback<'_>>,
+    ) -> usize {
+        self.pending.extend_from_slice(chunk);
+        let hits = match marker {
+            Some(m) => strip_prompt_marker(&mut self.pending, m),
+            None => 0,
+        };
+        while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+            self.emit_line(&self.pending[..nl], secret, on_line);
+            self.full.extend_from_slice(&self.pending[..=nl]);
+            self.pending.drain(..=nl);
+        }
+        hits
+    }
+
+    fn finish(mut self, secret: Option<&str>, on_line: &mut Option<LineCallback<'_>>) -> String {
+        if !self.pending.is_empty() {
+            self.emit_line(&self.pending, secret, on_line);
+            self.full.extend_from_slice(&self.pending);
+        }
+        let out = String::from_utf8_lossy(&self.full).into_owned();
+        match secret {
+            Some(pw) => redact_secret(&out, pw),
+            None => out,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Executor: Send + Sync {
     /// Run a shell command on the target, capturing output and exit code.
     async fn run(&self, cmd: &str) -> crate::Result<CmdOutput>;
+
+    /// Execute a command on the target while streaming stdout/stderr lines
+    /// to `on_line` (trailing `\n` / `\r\n` stripped; any partial tail is
+    /// flushed on EOF). Returns the aggregated [`CmdOutput`].
+    ///
+    /// Default implementation falls back to [`Executor::run`] and replays
+    /// captured stdout then stderr lines after completion.
+    async fn run_streaming(
+        &self,
+        cmd: &str,
+        on_line: &mut (dyn for<'a> FnMut(OutputStream, &'a str) + Send),
+    ) -> crate::Result<CmdOutput> {
+        let out = self.run(cmd).await?;
+        emit_complete_lines(OutputStream::Stdout, &out.stdout, on_line);
+        emit_complete_lines(OutputStream::Stderr, &out.stderr, on_line);
+        Ok(out)
+    }
 
     /// Run a long-running command asynchronously on the target with detached
     /// execution and periodic polling (`timeout_secs` = max wall time,
@@ -200,6 +326,81 @@ impl Executor for LocalExecutor {
         })
     }
 
+    async fn run_streaming(
+        &self,
+        cmd: &str,
+        on_line: &mut (dyn for<'a> FnMut(OutputStream, &'a str) + Send),
+    ) -> crate::Result<CmdOutput> {
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt;
+        use tokio::process::Command;
+
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-Command", cmd]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", cmd]);
+            c
+        };
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let mut out_acc = StreamAccumulator::new(OutputStream::Stdout);
+        let mut err_acc = StreamAccumulator::new(OutputStream::Stderr);
+        let mut out_buf = [0u8; 8192];
+        let mut err_buf = [0u8; 8192];
+        let mut out_done = stdout.is_none();
+        let mut err_done = stderr.is_none();
+        let mut cb = Some(on_line);
+
+        while !out_done || !err_done {
+            tokio::select! {
+                res = async {
+                    match stdout.as_mut() {
+                        Some(s) => s.read(&mut out_buf).await,
+                        None => std::future::pending().await,
+                    }
+                }, if !out_done => {
+                    let n = res?;
+                    if n == 0 {
+                        out_done = true;
+                    } else {
+                        out_acc.push(&out_buf[..n], None, None, &mut cb);
+                    }
+                }
+                res = async {
+                    match stderr.as_mut() {
+                        Some(s) => s.read(&mut err_buf).await,
+                        None => std::future::pending().await,
+                    }
+                }, if !err_done => {
+                    let n = res?;
+                    if n == 0 {
+                        err_done = true;
+                    } else {
+                        err_acc.push(&err_buf[..n], None, None, &mut cb);
+                    }
+                }
+            }
+        }
+
+        let status = child.wait().await?;
+        let out_str = out_acc.finish(None, &mut cb);
+        let err_str = err_acc.finish(None, &mut cb);
+        Ok(CmdOutput {
+            code: status.code().unwrap_or(-1),
+            stdout: out_str,
+            stderr: err_str,
+        })
+    }
+
     async fn run_async(
         &self,
         cmd: &str,
@@ -286,7 +487,10 @@ mod ssh {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::RwLock;
 
-    use super::{local_temp_sibling, redact_secret, sh_quote, unique_token, CmdOutput, Executor};
+    use super::{
+        local_temp_sibling, redact_secret, sh_quote, strip_prompt_marker, unique_token, CmdOutput,
+        Executor, LineCallback, OutputStream, StreamAccumulator,
+    };
 
     /// Bounded buffer size for streaming SFTP / SSH file transfers (256 KiB).
     const STREAM_CHUNK: usize = 256 * 1024;
@@ -297,8 +501,15 @@ mod ssh {
     /// Default SFTP per-request timeout (seconds) for large/slow WAN transfers.
     const SFTP_REQUEST_TIMEOUT_SECS: u64 = 60;
 
+    /// Custom host-key verifier callback: `(host, port, sha256_fingerprint) -> Result<()>`.
+    ///
+    /// `sha256_fingerprint` uses standard OpenSSH SHA-256 display format
+    /// (`"SHA256:<base64>"`). Returning `Ok(())` accepts the host key; returning
+    /// `Err(_)` rejects the handshake and surfaces the error message.
+    pub type HostKeyVerifier = Arc<dyn Fn(&str, u16, &str) -> crate::Result<()> + Send + Sync>;
+
     /// SSH server host-key verification policy.
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Clone)]
     pub enum HostKeyPolicy {
         /// Default (D-094): TOFU (`accept-new`), pinning first-seen host keys in `path`.
         AcceptNew { path: PathBuf },
@@ -309,7 +520,39 @@ mod ssh {
         /// Explicitly disabled (`CRATER_HOST_KEY_CHECKING=0|false|no|off`), intended
         /// only for ephemeral test VMs. Cannot override an explicit `strict = true`.
         InsecureDisable,
+        /// Embedded-host callback for database/programmatic fingerprint pinning
+        /// without writing a temporary `known_hosts` file.
+        Custom(HostKeyVerifier),
     }
+
+    impl fmt::Debug for HostKeyPolicy {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::AcceptNew { path } => {
+                    f.debug_struct("AcceptNew").field("path", path).finish()
+                }
+                Self::Strict { path } => f.debug_struct("Strict").field("path", path).finish(),
+                Self::InsecureDisable => f.write_str("InsecureDisable"),
+                Self::Custom(_) => f.write_str("Custom(<verifier>)"),
+            }
+        }
+    }
+
+    impl PartialEq for HostKeyPolicy {
+        fn eq(&self, other: &Self) -> bool {
+            match (self, other) {
+                (Self::AcceptNew { path: a }, Self::AcceptNew { path: b }) => a == b,
+                (Self::Strict { path: a }, Self::Strict { path: b }) => a == b,
+                (Self::InsecureDisable, Self::InsecureDisable) => true,
+                (Self::Custom(a), Self::Custom(b)) => {
+                    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+                }
+                _ => false,
+            }
+        }
+    }
+
+    impl Eq for HostKeyPolicy {}
 
     impl HostKeyPolicy {
         /// Default policy from environment variables (`CRATER_KNOWN_HOSTS`,
@@ -371,6 +614,14 @@ mod ssh {
             }
             Ok(())
         }
+
+        /// Construct a [`HostKeyPolicy::Custom`] from any `Send + Sync` verifier closure.
+        pub fn custom<F>(verifier: F) -> Self
+        where
+            F: Fn(&str, u16, &str) -> crate::Result<()> + Send + Sync + 'static,
+        {
+            Self::Custom(Arc::new(verifier))
+        }
     }
 
     impl Default for HostKeyPolicy {
@@ -381,6 +632,33 @@ mod ssh {
         }
     }
 
+    fn check_host_key(
+        host: &str,
+        port: u16,
+        key: &PublicKey,
+        policy: &HostKeyPolicy,
+    ) -> crate::Result<bool> {
+        match policy {
+            HostKeyPolicy::InsecureDisable => Ok(true),
+            HostKeyPolicy::AcceptNew { path } => {
+                Ok(verify_host_key_at(host, port, key, path, false))
+            }
+            HostKeyPolicy::Strict { path } => Ok(verify_host_key_at(host, port, key, path, true)),
+            HostKeyPolicy::Custom(verifier) => {
+                let fp = key.fingerprint(HashAlg::Sha256).to_string();
+                match verifier(host, port, &fp) {
+                    Ok(()) => Ok(true),
+                    Err(e) => {
+                        tracing::error!(
+                            "ssh: 自定义 host key 校验拒绝 {host}:{port}(指纹 {fp}): {e}"
+                        );
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
     /// Evaluate a server public key against a [`HostKeyPolicy`].
     pub fn verify_host_key_with_policy(
         host: &str,
@@ -388,11 +666,7 @@ mod ssh {
         key: &PublicKey,
         policy: &HostKeyPolicy,
     ) -> bool {
-        match policy {
-            HostKeyPolicy::InsecureDisable => true,
-            HostKeyPolicy::AcceptNew { path } => verify_host_key_at(host, port, key, path, false),
-            HostKeyPolicy::Strict { path } => verify_host_key_at(host, port, key, path, true),
-        }
+        check_host_key(host, port, key, policy).unwrap_or(false)
     }
 
     /// Check `known_hosts` at `path`, stripping any leading UTF-8 BOM (`\xEF\xBB\xBF`
@@ -584,6 +858,7 @@ mod ssh {
         host: String,
         port: u16,
         policy: HostKeyPolicy,
+        rejection_reason: Arc<std::sync::Mutex<Option<String>>>,
     }
 
     impl client::Handler for ClientHandler {
@@ -597,12 +872,13 @@ mod ssh {
             let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
                 return Ok(false);
             };
-            Ok(verify_host_key_with_policy(
-                &self.host,
-                self.port,
-                key,
-                &self.policy,
-            ))
+            match check_host_key(&self.host, self.port, key, &self.policy) {
+                Ok(accepted) => Ok(accepted),
+                Err(e) => {
+                    *self.rejection_reason.lock().unwrap() = Some(e.to_string());
+                    Ok(false)
+                }
+            }
         }
     }
 
@@ -644,30 +920,6 @@ mod ssh {
             let wrapped = format!("sudo -n -u {uq} -- sh -c {cq}");
             (wrapped, None)
         }
-    }
-
-    /// Remove all occurrences of `marker` bytes from `buf`, returning how many
-    /// occurrences were found.
-    fn strip_prompt_marker(buf: &mut Vec<u8>, marker: &[u8]) -> usize {
-        if marker.is_empty() || buf.len() < marker.len() {
-            return 0;
-        }
-        let mut count = 0usize;
-        let mut out = Vec::with_capacity(buf.len());
-        let mut i = 0usize;
-        while i < buf.len() {
-            if i + marker.len() <= buf.len() && &buf[i..i + marker.len()] == marker {
-                count += 1;
-                i += marker.len();
-            } else {
-                out.push(buf[i]);
-                i += 1;
-            }
-        }
-        if count > 0 {
-            *buf = out;
-        }
-        count
     }
 
     /// Build the elevated promote command that creates target parent directories,
@@ -733,14 +985,22 @@ mod ssh {
                 keepalive_max: ep.options.keepalive_max,
                 ..client::Config::default()
             });
+            let rejection_reason = Arc::new(std::sync::Mutex::new(None));
             let handler = ClientHandler {
                 host: ep.host.clone(),
                 port: ep.port,
                 policy: ep.options.host_key.clone(),
+                rejection_reason: Arc::clone(&rejection_reason),
             };
             let mut handle = client::connect(config, (ep.host.as_str(), ep.port), handler)
                 .await
-                .map_err(|e| anyhow::anyhow!("ssh connect {}:{} failed: {e}", ep.host, ep.port))?;
+                .map_err(|e| {
+                    if let Some(reason) = rejection_reason.lock().unwrap().take() {
+                        anyhow::anyhow!("ssh connect {}:{} failed: {reason}", ep.host, ep.port)
+                    } else {
+                        anyhow::anyhow!("ssh connect {}:{} failed: {e}", ep.host, ep.port)
+                    }
+                })?;
             let auth_res = match &ep.auth {
                 SshAuth::Password(pw) => {
                     handle
@@ -825,100 +1085,70 @@ mod ssh {
 
         /// Run a command directly as the SSH login user (never wrapped with `sudo`).
         async fn exec_unprivileged(&self, cmd: &str) -> crate::Result<CmdOutput> {
-            let mut channel = self.open_session_channel().await?;
-            channel.exec(true, cmd).await?;
-
-            let mut code: Option<i32> = None;
-            let mut stdout: Vec<u8> = Vec::new();
-            let mut stderr: Vec<u8> = Vec::new();
-
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { ref data } => stdout.extend_from_slice(data),
-                    ChannelMsg::ExtendedData { ref data, ext } => {
-                        if ext == 1 {
-                            stderr.extend_from_slice(data);
-                        } else {
-                            stdout.extend_from_slice(data);
-                        }
-                    }
-                    ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
-                    _ => {}
-                }
-            }
-
-            Ok(CmdOutput {
-                code: code.unwrap_or(-1),
-                stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&stderr).into_owned(),
-            })
+            self.exec_channel(cmd, None, None).await
         }
 
-        /// Run a command with `become` (`sudo`) when configured, delivering any
-        /// password strictly over stdin on sudo's prompt marker and redacting it
-        /// from all outputs.
-        async fn exec_with_become(
+        /// Execute a command over an SSH exec channel with optional `become`
+        /// privilege escalation and optional real-time line streaming.
+        async fn exec_channel(
             &self,
             cmd: &str,
-            cfg: &BecomeConfig,
+            become_cfg: Option<&BecomeConfig>,
+            mut on_line: Option<LineCallback<'_>>,
         ) -> crate::Result<CmdOutput> {
-            let (wrapped, prompt_marker) = wrap_become_command(cmd, cfg);
+            let (wire_cmd, prompt_marker) = match become_cfg {
+                Some(cfg) => wrap_become_command(cmd, cfg),
+                None => (cmd.to_string(), None),
+            };
+            let secret = become_cfg.and_then(|c| c.password.as_deref());
+            let marker_bytes = prompt_marker.as_deref().map(str::as_bytes);
+
             let mut channel = self.open_session_channel().await?;
-            channel.exec(true, wrapped.as_str()).await?;
+            channel.exec(true, wire_cmd.as_str()).await?;
 
             let mut code: Option<i32> = None;
-            let mut stdout: Vec<u8> = Vec::new();
-            let mut stderr: Vec<u8> = Vec::new();
+            let mut out_acc = StreamAccumulator::new(OutputStream::Stdout);
+            let mut err_acc = StreamAccumulator::new(OutputStream::Stderr);
             let mut pw_sent = false;
-            let marker_bytes = prompt_marker.as_deref().map(str::as_bytes);
 
             while let Some(msg) = channel.wait().await {
                 match msg {
-                    ChannelMsg::Data { ref data } => stdout.extend_from_slice(data),
-                    ChannelMsg::ExtendedData { ref data, ext } => {
-                        if ext == 1 {
-                            stderr.extend_from_slice(data);
-                            if let (Some(marker), Some(pw)) =
-                                (marker_bytes, cfg.password.as_deref())
-                            {
-                                let hits = strip_prompt_marker(&mut stderr, marker);
-                                if hits > 0 {
-                                    if pw_sent {
-                                        let _ = channel.eof().await;
-                                        let _ = channel.close().await;
-                                        anyhow::bail!(
+                    ChannelMsg::Data { ref data } => {
+                        out_acc.push(data, None, secret, &mut on_line);
+                    }
+                    ChannelMsg::ExtendedData { ref data, ext: 1 } => {
+                        let hits = err_acc.push(data, marker_bytes, secret, &mut on_line);
+                        if hits > 0 {
+                            if let Some(pw) = secret {
+                                if pw_sent {
+                                    let _ = channel.eof().await;
+                                    let _ = channel.close().await;
+                                    anyhow::bail!(
                                         "sudo 提权认证失败(请检查 --become-password / become_password)"
                                     );
-                                    }
-                                    let mut line = Vec::with_capacity(pw.len() + 1);
-                                    line.extend_from_slice(pw.as_bytes());
-                                    line.push(b'\n');
-                                    channel.data(&line[..]).await.map_err(|e| {
-                                        anyhow::anyhow!("sudo 密码写入 stdin 失败: {e}")
-                                    })?;
-                                    pw_sent = true;
                                 }
+                                let mut line = Vec::with_capacity(pw.len() + 1);
+                                line.extend_from_slice(pw.as_bytes());
+                                line.push(b'\n');
+                                channel.data(&line[..]).await.map_err(|e| {
+                                    anyhow::anyhow!("sudo 密码写入 stdin 失败: {e}")
+                                })?;
+                                pw_sent = true;
                             }
-                        } else {
-                            stdout.extend_from_slice(data);
                         }
+                    }
+                    ChannelMsg::ExtendedData { ref data, .. } => {
+                        out_acc.push(data, None, secret, &mut on_line);
                     }
                     ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
                     _ => {}
                 }
             }
 
-            let mut out_str = String::from_utf8_lossy(&stdout).into_owned();
-            let mut err_str = String::from_utf8_lossy(&stderr).into_owned();
-            if let Some(pw) = cfg.password.as_deref() {
-                out_str = redact_secret(&out_str, pw);
-                err_str = redact_secret(&err_str, pw);
-            }
-
             Ok(CmdOutput {
                 code: code.unwrap_or(-1),
-                stdout: out_str,
-                stderr: err_str,
+                stdout: out_acc.finish(secret, &mut on_line),
+                stderr: err_acc.finish(secret, &mut on_line),
             })
         }
 
@@ -1251,10 +1481,21 @@ mod ssh {
     #[async_trait]
     impl Executor for SshExecutor {
         async fn run(&self, cmd: &str) -> crate::Result<CmdOutput> {
-            match &self.endpoint.options.become_cfg {
-                Some(cfg) => self.exec_with_become(cmd, cfg).await,
-                None => self.exec_unprivileged(cmd).await,
-            }
+            self.exec_channel(cmd, self.endpoint.options.become_cfg.as_ref(), None)
+                .await
+        }
+
+        async fn run_streaming(
+            &self,
+            cmd: &str,
+            on_line: &mut (dyn for<'a> FnMut(OutputStream, &'a str) + Send),
+        ) -> crate::Result<CmdOutput> {
+            self.exec_channel(
+                cmd,
+                self.endpoint.options.become_cfg.as_ref(),
+                Some(on_line),
+            )
+            .await
         }
 
         /// Remote detached async execution + periodic polling + automatic SSH
@@ -1709,12 +1950,57 @@ mod ssh {
             );
             assert!(cmd.contains("'/tmp/.crater-stage-1'"), "{cmd}");
         }
+
+        #[test]
+        fn custom_host_key_policy_passes_sha256_fingerprint_and_supports_debug_eq() {
+            let expected = gen_key();
+            let unexpected = gen_key();
+            let expected_fp = expected.fingerprint(HashAlg::Sha256).to_string();
+            assert!(expected_fp.starts_with("SHA256:"));
+
+            let policy = HostKeyPolicy::custom({
+                let expected_fp = expected_fp.clone();
+                move |host, port, fp| {
+                    if host == "10.0.0.5" && port == 2222 && fp == expected_fp {
+                        Ok(())
+                    } else {
+                        anyhow::bail!("unexpected fingerprint {fp} for {host}:{port}")
+                    }
+                }
+            });
+
+            assert_eq!(format!("{policy:?}"), "Custom(<verifier>)");
+            assert_eq!(policy, policy.clone());
+            assert_ne!(policy, HostKeyPolicy::custom(|_, _, _| Ok(())));
+            assert_ne!(policy, HostKeyPolicy::InsecureDisable);
+
+            assert!(check_host_key("10.0.0.5", 2222, &expected, &policy).unwrap());
+            assert!(verify_host_key_with_policy(
+                "10.0.0.5", 2222, &expected, &policy
+            ));
+
+            let err = check_host_key("10.0.0.5", 2222, &unexpected, &policy).unwrap_err();
+            assert!(err.to_string().contains("unexpected fingerprint"));
+            assert!(!verify_host_key_with_policy(
+                "10.0.0.5",
+                2222,
+                &unexpected,
+                &policy
+            ));
+            assert!(!verify_host_key_with_policy(
+                "10.0.0.99",
+                2222,
+                &expected,
+                &policy
+            ));
+        }
     }
 }
 
 #[cfg(feature = "ssh")]
 pub use ssh::{
-    verify_host_key_with_policy, BecomeConfig, HostKeyPolicy, SshAuth, SshExecutor, SshOptions,
+    verify_host_key_with_policy, BecomeConfig, HostKeyPolicy, HostKeyVerifier, SshAuth,
+    SshExecutor, SshOptions,
 };
 
 #[cfg(test)]
@@ -1799,5 +2085,100 @@ mod write_file_tests {
         let cmds = r.cmds.lock().unwrap().clone();
         assert_eq!(cmds.len(), 1);
         assert!(cmds[0].contains(": > '/etc/empty'"));
+    }
+
+    #[tokio::test]
+    async fn default_run_streaming_falls_back_to_run_and_emits_lines() {
+        struct CannedExecutor;
+
+        #[async_trait]
+        impl Executor for CannedExecutor {
+            async fn run(&self, _cmd: &str) -> crate::Result<CmdOutput> {
+                Ok(CmdOutput {
+                    code: 0,
+                    stdout: "alpha\r\nbeta\n".into(),
+                    stderr: "warn 1\npartial err".into(),
+                })
+            }
+        }
+
+        let exec = CannedExecutor;
+        let mut lines = Vec::new();
+        let out = exec
+            .run_streaming("echo test", &mut |stream, line| {
+                lines.push((stream, line.to_string()));
+            })
+            .await
+            .unwrap();
+        assert!(out.ok());
+        assert_eq!(
+            lines,
+            vec![
+                (OutputStream::Stdout, "alpha".into()),
+                (OutputStream::Stdout, "beta".into()),
+                (OutputStream::Stderr, "warn 1".into()),
+                (OutputStream::Stderr, "partial err".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_executor_run_streaming_captures_stdout_stderr_and_partial_tail() {
+        let exec = LocalExecutor;
+        let mut lines = Vec::new();
+        let cmd = if cfg!(windows) {
+            "Write-Output 'local-out-1'; Write-Output 'local-out-2'; [Console]::Error.Write('local-err-partial')"
+        } else {
+            "printf 'local-out-1\\nlocal-out-2\\n'; printf 'local-err-partial' >&2"
+        };
+        let out = exec
+            .run_streaming(cmd, &mut |stream, line| {
+                lines.push((stream, line.to_string()));
+            })
+            .await
+            .unwrap();
+        assert!(out.ok());
+        assert!(lines.contains(&(OutputStream::Stdout, "local-out-1".into())));
+        assert!(lines.contains(&(OutputStream::Stdout, "local-out-2".into())));
+        assert!(lines.contains(&(OutputStream::Stderr, "local-err-partial".into())));
+    }
+
+    #[test]
+    fn stream_accumulator_handles_split_utf8_prompt_markers_and_redaction() {
+        let mut lines = Vec::new();
+        let mut acc = StreamAccumulator::new(OutputStream::Stderr);
+        let mut push_chunk = |chunk: &[u8]| {
+            let mut cb_fn = |stream: OutputStream, line: &str| {
+                lines.push((stream, line.to_string()));
+            };
+            let mut cb: Option<LineCallback<'_>> = Some(&mut cb_fn);
+            acc.push(
+                chunk,
+                Some(b"CRATER_SUDO_PROMPT_1:"),
+                Some("s3cr3t"),
+                &mut cb,
+            )
+        };
+
+        // Split prompt marker, multi-byte UTF-8 ("你好"), AND secret across packets.
+        assert_eq!(push_chunk(b"CRATER_SUDO_"), 0);
+        assert_eq!(push_chunk(b"PROMPT_1:\xE4\xBD"), 1);
+        assert_eq!(push_chunk(b"\xA0\xE5\xA5\xBD s3c"), 0);
+        assert_eq!(push_chunk(b"r3t\r\ntail"), 0);
+
+        let mut finish_fn = |stream: OutputStream, line: &str| {
+            lines.push((stream, line.to_string()));
+        };
+        let mut cb: Option<LineCallback<'_>> = Some(&mut finish_fn);
+        let full = acc.finish(Some("s3cr3t"), &mut cb);
+
+        assert_eq!(
+            lines,
+            vec![
+                (OutputStream::Stderr, "你好 <redacted>".into()),
+                (OutputStream::Stderr, "tail".into()),
+            ]
+        );
+        assert_eq!(full, "你好 <redacted>\r\ntail");
     }
 }

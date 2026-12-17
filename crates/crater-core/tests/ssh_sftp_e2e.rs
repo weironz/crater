@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use russh::keys::{Algorithm, PrivateKey, PublicKey};
+use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
@@ -26,7 +26,7 @@ use tokio::net::TcpListener;
 
 use crater_core::bundle::sha256_file;
 use crater_core::executor::{
-    BecomeConfig, Executor, HostKeyPolicy, SshAuth, SshExecutor, SshOptions,
+    BecomeConfig, Executor, HostKeyPolicy, OutputStream, SshAuth, SshExecutor, SshOptions,
 };
 
 // ---------------------------------------------------------------------------
@@ -338,7 +338,16 @@ impl server::Handler for MockClientHandler {
             }
         }
 
-        // 4. Trivial filesystem helpers (`mkdir -p`, `chmod`, `rm -rf`).
+        // 4. Streaming line-chunk demo (split lines + interleaved stderr + partial tail).
+        if cmd == "stream-demo" {
+            session.data(channel, b"step 1\nste".to_vec())?;
+            session.extended_data(channel, 1, b"warn A\n".to_vec())?;
+            session.data(channel, b"p 2\r\n".to_vec())?;
+            session.extended_data(channel, 1, b"partial-tail".to_vec())?;
+            return finish_exec(session, channel, 0, b"", b"");
+        }
+
+        // 5. Trivial filesystem helpers (`mkdir -p`, `chmod`, `rm -rf`).
         if cmd.starts_with("mkdir -p")
             || cmd.starts_with("chmod ")
             || cmd.starts_with("rm -rf ")
@@ -653,5 +662,135 @@ async fn become_put_file_and_write_file_converge_ownership_to_become_user() {
         let chown_i = p.find("chown").unwrap();
         let mv_i = p.find("mv -f").unwrap();
         assert!(chown_i < mv_i, "must chown before mv: {p}");
+    }
+}
+
+#[tokio::test]
+async fn custom_host_key_policy_accepts_pinned_sha256_and_rejects_mismatch() {
+    let srv = start_mock_server().await;
+    let expected_fp = srv.pub_key.fingerprint(HashAlg::Sha256).to_string();
+    assert!(expected_fp.starts_with("SHA256:"));
+
+    let auth = SshAuth::Password("test-ssh-pw".into());
+
+    // 1. Custom callback rejection surfaces the verifier error message.
+    let reject_opts = SshOptions {
+        host_key: HostKeyPolicy::custom(|host, port, fp| {
+            anyhow::bail!("db pinned mismatch for {host}:{port}: got {fp}")
+        }),
+        ..Default::default()
+    };
+    let err =
+        SshExecutor::connect_with_options("127.0.0.1", srv.port, "ubuntu", &auth, reject_opts)
+            .await
+            .err()
+            .expect("custom rejection must abort handshake");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("db pinned mismatch") && msg.contains(&expected_fp),
+        "unexpected error: {msg}"
+    );
+
+    // 2. Custom callback matching the pinned SHA-256 fingerprint connects cleanly
+    //    without touching any `known_hosts` file on disk.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    let expected_port = srv.port;
+    let accept_opts = SshOptions {
+        host_key: HostKeyPolicy::Custom(Arc::new(move |host, port, fp| {
+            seen_cb
+                .lock()
+                .unwrap()
+                .push((host.to_string(), port, fp.to_string()));
+            if host == "127.0.0.1" && port == expected_port && fp == expected_fp {
+                Ok(())
+            } else {
+                anyhow::bail!("unexpected host key")
+            }
+        })),
+        ..Default::default()
+    };
+    let exec =
+        SshExecutor::connect_with_options("127.0.0.1", srv.port, "ubuntu", &auth, accept_opts)
+            .await
+            .expect("matching custom fingerprint should succeed");
+    let out = exec.run("id").await.unwrap();
+    assert!(out.ok());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn run_streaming_emits_real_time_stdout_stderr_and_redacts_become_secret() {
+    let srv = start_mock_server().await;
+    let expected_fp = srv.pub_key.fingerprint(HashAlg::Sha256).to_string();
+    let auth = SshAuth::Password("test-ssh-pw".into());
+
+    // 1. Unprivileged streaming with split chunks, CRLF, interleaved stderr, and partial tail.
+    let opts = SshOptions {
+        host_key: HostKeyPolicy::custom({
+            let expected_fp = expected_fp.clone();
+            move |_, _, fp| {
+                anyhow::ensure!(fp == expected_fp, "mismatch");
+                Ok(())
+            }
+        }),
+        ..Default::default()
+    };
+    let exec = SshExecutor::connect_with_options("127.0.0.1", srv.port, "ubuntu", &auth, opts)
+        .await
+        .unwrap();
+
+    let mut streamed = Vec::new();
+    let out = exec
+        .run_streaming("stream-demo", &mut |stream, line| {
+            streamed.push((stream, line.to_string()));
+        })
+        .await
+        .unwrap();
+    assert!(out.ok());
+    assert_eq!(out.stdout, "step 1\nstep 2\r\n");
+    assert_eq!(out.stderr, "warn A\npartial-tail");
+    assert_eq!(
+        streamed,
+        vec![
+            (OutputStream::Stdout, "step 1".into()),
+            (OutputStream::Stderr, "warn A".into()),
+            (OutputStream::Stdout, "step 2".into()),
+            (OutputStream::Stderr, "partial-tail".into()),
+        ]
+    );
+
+    // 2. Privileged (`become`) streaming strips prompt marker and redacts secret in callbacks.
+    let become_opts = SshOptions {
+        host_key: HostKeyPolicy::custom(move |_, _, fp| {
+            anyhow::ensure!(fp == expected_fp, "mismatch");
+            Ok(())
+        }),
+        become_cfg: Some(BecomeConfig::root(Some("s3cret-sudo-pw".into()))),
+        ..Default::default()
+    };
+    let sudo_exec =
+        SshExecutor::connect_with_options("127.0.0.1", srv.port, "ubuntu", &auth, become_opts)
+            .await
+            .unwrap();
+
+    let mut sudo_lines = Vec::new();
+    let sudo_out = sudo_exec
+        .run_streaming("id", &mut |stream, line| {
+            sudo_lines.push((stream, line.to_string()));
+        })
+        .await
+        .unwrap();
+    assert!(sudo_out.ok());
+    assert_eq!(
+        sudo_lines,
+        vec![
+            (OutputStream::Stdout, "uid=0(root)".into()),
+            (OutputStream::Stderr, "notice: echoed <redacted>".into()),
+        ]
+    );
+    for (_, line) in &sudo_lines {
+        assert!(!line.contains("s3cret-sudo-pw"));
+        assert!(!line.contains("CRATER_SUDO_PROMPT_"));
     }
 }
