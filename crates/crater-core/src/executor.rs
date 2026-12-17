@@ -13,30 +13,12 @@
 //!   - SSH transport keepalive + detached remote async execution with polling and
 //!     automatic SSH reconnection ([`Executor::run_async`]).
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use russh::client;
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
-use russh::ChannelMsg;
-use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::RwLock;
-
-/// Bounded buffer size for streaming SFTP / SSH file transfers (256 KiB).
-const STREAM_CHUNK: usize = 256 * 1024;
-/// Default SSH keepalive interval (seconds) to prevent NAT/firewall idle drops.
-const DEFAULT_KEEPALIVE_SECS: u64 = 30;
-/// Default maximum missed keepalive replies before closing the SSH session.
-const DEFAULT_KEEPALIVE_MAX: usize = 6;
-/// Default SFTP per-request timeout (seconds) for large/slow WAN transfers.
-const SFTP_REQUEST_TIMEOUT_SECS: u64 = 60;
 
 static UNIQUE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -285,782 +267,845 @@ impl Executor for LocalExecutor {
 }
 
 // ---------------------------------------------------------------------------
-// SSH host-key verification policy
+// SSH host-key verification policy & SSH executor (`ssh` feature)
 // ---------------------------------------------------------------------------
 
-/// SSH server host-key verification policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostKeyPolicy {
-    /// Default (D-094): TOFU (`accept-new`), pinning first-seen host keys in `path`.
-    AcceptNew { path: PathBuf },
-    /// Strict verification: `path` MUST exist and already contain a matching
-    /// key for `(host, port)`. Unknown hosts and changed keys are both refused,
-    /// and `path` is never modified.
-    Strict { path: PathBuf },
-    /// Explicitly disabled (`CRATER_HOST_KEY_CHECKING=0|false|no|off`), intended
-    /// only for ephemeral test VMs. Cannot override an explicit `strict = true`.
-    InsecureDisable,
-}
+#[cfg(feature = "ssh")]
+mod ssh {
+    use std::fmt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-impl HostKeyPolicy {
-    /// Default policy from environment variables (`CRATER_KNOWN_HOSTS`,
-    /// `CRATER_HOST_KEY_CHECKING`).
-    pub fn from_env() -> crate::Result<Self> {
-        Self::from_env_and_opts(None, false)
+    use async_trait::async_trait;
+    use russh::client;
+    use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+    use russh::ChannelMsg;
+    use russh_sftp::client::SftpSession;
+    use russh_sftp::protocol::{FileAttributes, OpenFlags};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::RwLock;
+
+    use super::{local_temp_sibling, redact_secret, sh_quote, unique_token, CmdOutput, Executor};
+
+    /// Bounded buffer size for streaming SFTP / SSH file transfers (256 KiB).
+    const STREAM_CHUNK: usize = 256 * 1024;
+    /// Default SSH keepalive interval (seconds) to prevent NAT/firewall idle drops.
+    const DEFAULT_KEEPALIVE_SECS: u64 = 30;
+    /// Default maximum missed keepalive replies before closing the SSH session.
+    const DEFAULT_KEEPALIVE_MAX: usize = 6;
+    /// Default SFTP per-request timeout (seconds) for large/slow WAN transfers.
+    const SFTP_REQUEST_TIMEOUT_SECS: u64 = 60;
+
+    /// SSH server host-key verification policy.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum HostKeyPolicy {
+        /// Default (D-094): TOFU (`accept-new`), pinning first-seen host keys in `path`.
+        AcceptNew { path: PathBuf },
+        /// Strict verification: `path` MUST exist and already contain a matching
+        /// key for `(host, port)`. Unknown hosts and changed keys are both refused,
+        /// and `path` is never modified.
+        Strict { path: PathBuf },
+        /// Explicitly disabled (`CRATER_HOST_KEY_CHECKING=0|false|no|off`), intended
+        /// only for ephemeral test VMs. Cannot override an explicit `strict = true`.
+        InsecureDisable,
     }
 
-    /// Resolve host-key policy from explicit options + environment variables.
-    ///
-    /// Security boundary: when `strict` is `true`, a weakened
-    /// `CRATER_HOST_KEY_CHECKING=0` environment variable is IGNORED (cannot
-    /// downgrade explicit strict verification).
-    pub fn from_env_and_opts(known_hosts: Option<PathBuf>, strict: bool) -> crate::Result<Self> {
-        let path = known_hosts
-            .or_else(|| {
-                std::env::var_os("CRATER_KNOWN_HOSTS")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(|| crate::store::ImageStore::home().join("known_hosts"));
-
-        if strict {
-            return Ok(HostKeyPolicy::Strict { path });
+    impl HostKeyPolicy {
+        /// Default policy from environment variables (`CRATER_KNOWN_HOSTS`,
+        /// `CRATER_HOST_KEY_CHECKING`).
+        pub fn from_env() -> crate::Result<Self> {
+            Self::from_env_and_opts(None, false)
         }
 
-        if let Ok(raw) = std::env::var("CRATER_HOST_KEY_CHECKING") {
-            let v = raw.trim().to_ascii_lowercase();
-            if !v.is_empty() {
-                return match v.as_str() {
-                    "0" | "false" | "no" | "off" => Ok(HostKeyPolicy::InsecureDisable),
-                    "strict" | "yes" | "true" | "1" => Ok(HostKeyPolicy::Strict { path }),
-                    "accept-new" | "tofu" => Ok(HostKeyPolicy::AcceptNew { path }),
-                    other => anyhow::bail!(
-                        "未知 CRATER_HOST_KEY_CHECKING 值 `{other}`\
-                         (支持: strict / accept-new / 0)"
-                    ),
-                };
+        /// Resolve host-key policy from explicit options + environment variables.
+        ///
+        /// Security boundary: when `strict` is `true`, a weakened
+        /// `CRATER_HOST_KEY_CHECKING=0` environment variable is IGNORED (cannot
+        /// downgrade explicit strict verification).
+        pub fn from_env_and_opts(
+            known_hosts: Option<PathBuf>,
+            strict: bool,
+        ) -> crate::Result<Self> {
+            let path = known_hosts
+                .or_else(|| {
+                    std::env::var_os("CRATER_KNOWN_HOSTS")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| crate::crater_home().join("known_hosts"));
+
+            if strict {
+                return Ok(HostKeyPolicy::Strict { path });
             }
+
+            if let Ok(raw) = std::env::var("CRATER_HOST_KEY_CHECKING") {
+                let v = raw.trim().to_ascii_lowercase();
+                if !v.is_empty() {
+                    return match v.as_str() {
+                        "0" | "false" | "no" | "off" => Ok(HostKeyPolicy::InsecureDisable),
+                        "strict" | "yes" | "true" | "1" => Ok(HostKeyPolicy::Strict { path }),
+                        "accept-new" | "tofu" => Ok(HostKeyPolicy::AcceptNew { path }),
+                        other => anyhow::bail!(
+                            "未知 CRATER_HOST_KEY_CHECKING 值 `{other}`\
+                         (支持: strict / accept-new / 0)"
+                        ),
+                    };
+                }
+            }
+
+            Ok(HostKeyPolicy::AcceptNew { path })
         }
 
-        Ok(HostKeyPolicy::AcceptNew { path })
-    }
-
-    /// Pre-flight check before dialing SSH so missing strict `known_hosts`
-    /// fails with an actionable error instead of a generic handshake refusal.
-    pub fn validate_before_connect(&self) -> crate::Result<()> {
-        if let HostKeyPolicy::Strict { path } = self {
-            if !path.is_file() {
-                anyhow::bail!(
+        /// Pre-flight check before dialing SSH so missing strict `known_hosts`
+        /// fails with an actionable error instead of a generic handshake refusal.
+        pub fn validate_before_connect(&self) -> crate::Result<()> {
+            if let HostKeyPolicy::Strict { path } = self {
+                if !path.is_file() {
+                    anyhow::bail!(
                     "严格 host key 校验已启用,但 known_hosts 文件不存在:{}\n\
                      请先预验证主机公钥并写入该文件,或通过 --known-hosts / CRATER_KNOWN_HOSTS 指定正确路径。",
                     path.display()
                 );
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Default for HostKeyPolicy {
-    fn default() -> Self {
-        Self::from_env().unwrap_or_else(|_| HostKeyPolicy::AcceptNew {
-            path: crate::store::ImageStore::home().join("known_hosts"),
-        })
-    }
-}
-
-/// Evaluate a server public key against a [`HostKeyPolicy`].
-pub fn verify_host_key_with_policy(
-    host: &str,
-    port: u16,
-    key: &PublicKey,
-    policy: &HostKeyPolicy,
-) -> bool {
-    match policy {
-        HostKeyPolicy::InsecureDisable => true,
-        HostKeyPolicy::AcceptNew { path } => verify_host_key_at(host, port, key, path, false),
-        HostKeyPolicy::Strict { path } => verify_host_key_at(host, port, key, path, true),
-    }
-}
-
-/// Check `known_hosts` at `path`, stripping any leading UTF-8 BOM (`\xEF\xBB\xBF`
-/// often written by Windows PowerShell 5.1) into a transient file without
-/// mutating the original `known_hosts` on disk.
-fn check_known_hosts_path_bom_safe(
-    host: &str,
-    port: u16,
-    key: &PublicKey,
-    path: &Path,
-) -> Result<bool, russh::keys::Error> {
-    if let Ok(bytes) = std::fs::read(path) {
-        let mut rest = bytes.as_slice();
-        while let Some(after) = rest.strip_prefix(b"\xEF\xBB\xBF") {
-            rest = after;
-        }
-        if rest.len() != bytes.len() {
-            struct TempCleanup(PathBuf);
-            impl Drop for TempCleanup {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_file(&self.0);
                 }
             }
-            let tmp = std::env::temp_dir().join(format!(".crater-kh-{}.tmp", unique_token()));
-            std::fs::write(&tmp, rest)?;
-            let _guard = TempCleanup(tmp.clone());
-            return russh::keys::check_known_hosts_path(host, port, key, &tmp);
+            Ok(())
         }
     }
-    russh::keys::check_known_hosts_path(host, port, key, path)
-}
 
-/// Testable core of host-key checking against an explicit `known_hosts` file.
-fn verify_host_key_at(host: &str, port: u16, key: &PublicKey, path: &Path, strict: bool) -> bool {
-    use russh::keys::Error as KeyError;
-
-    if strict && !path.is_file() {
-        tracing::error!(
-            "ssh: 严格校验模式下 known_hosts 文件 {} 不存在,拒绝连接 {host}:{port}",
-            path.display()
-        );
-        return false;
+    impl Default for HostKeyPolicy {
+        fn default() -> Self {
+            Self::from_env().unwrap_or_else(|_| HostKeyPolicy::AcceptNew {
+                path: crate::crater_home().join("known_hosts"),
+            })
+        }
     }
 
-    match check_known_hosts_path_bom_safe(host, port, key, path) {
-        Ok(true) => true,
-        Ok(false) if strict => {
+    /// Evaluate a server public key against a [`HostKeyPolicy`].
+    pub fn verify_host_key_with_policy(
+        host: &str,
+        port: u16,
+        key: &PublicKey,
+        policy: &HostKeyPolicy,
+    ) -> bool {
+        match policy {
+            HostKeyPolicy::InsecureDisable => true,
+            HostKeyPolicy::AcceptNew { path } => verify_host_key_at(host, port, key, path, false),
+            HostKeyPolicy::Strict { path } => verify_host_key_at(host, port, key, path, true),
+        }
+    }
+
+    /// Check `known_hosts` at `path`, stripping any leading UTF-8 BOM (`\xEF\xBB\xBF`
+    /// often written by Windows PowerShell 5.1) into a transient file without
+    /// mutating the original `known_hosts` on disk.
+    fn check_known_hosts_path_bom_safe(
+        host: &str,
+        port: u16,
+        key: &PublicKey,
+        path: &Path,
+    ) -> Result<bool, russh::keys::Error> {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut rest = bytes.as_slice();
+            while let Some(after) = rest.strip_prefix(b"\xEF\xBB\xBF") {
+                rest = after;
+            }
+            if rest.len() != bytes.len() {
+                struct TempCleanup(PathBuf);
+                impl Drop for TempCleanup {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_file(&self.0);
+                    }
+                }
+                let tmp = std::env::temp_dir().join(format!(".crater-kh-{}.tmp", unique_token()));
+                std::fs::write(&tmp, rest)?;
+                let _guard = TempCleanup(tmp.clone());
+                return russh::keys::check_known_hosts_path(host, port, key, &tmp);
+            }
+        }
+        russh::keys::check_known_hosts_path(host, port, key, path)
+    }
+
+    /// Testable core of host-key checking against an explicit `known_hosts` file.
+    fn verify_host_key_at(
+        host: &str,
+        port: u16,
+        key: &PublicKey,
+        path: &Path,
+        strict: bool,
+    ) -> bool {
+        use russh::keys::Error as KeyError;
+
+        if strict && !path.is_file() {
             tracing::error!(
-                "ssh: 严格校验模式拒绝未知主机 {host}:{port}(指纹 {},未在 {} 中预验证)",
-                key.fingerprint(HashAlg::Sha256),
+                "ssh: 严格校验模式下 known_hosts 文件 {} 不存在,拒绝连接 {host}:{port}",
                 path.display()
             );
-            false
+            return false;
         }
-        // Unknown host (or no file yet) in AcceptNew mode → TOFU: pin it and proceed.
-        Ok(false) => {
-            match russh::keys::known_hosts::learn_known_hosts_path(host, port, key, path) {
-                Ok(()) => {
-                    tracing::info!(
-                        "ssh: 首次连接 {host}:{port},已钉其 host key({},记录于 {})",
-                        key.fingerprint(HashAlg::Sha256),
-                        path.display()
-                    );
-                    true
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "ssh: 无法记录 {host}:{port} 的 host key 到 {}:{e}(本次仍继续)",
-                        path.display()
-                    );
-                    true
+
+        match check_known_hosts_path_bom_safe(host, port, key, path) {
+            Ok(true) => true,
+            Ok(false) if strict => {
+                tracing::error!(
+                    "ssh: 严格校验模式拒绝未知主机 {host}:{port}(指纹 {},未在 {} 中预验证)",
+                    key.fingerprint(HashAlg::Sha256),
+                    path.display()
+                );
+                false
+            }
+            // Unknown host (or no file yet) in AcceptNew mode → TOFU: pin it and proceed.
+            Ok(false) => {
+                match russh::keys::known_hosts::learn_known_hosts_path(host, port, key, path) {
+                    Ok(()) => {
+                        tracing::info!(
+                            "ssh: 首次连接 {host}:{port},已钉其 host key({},记录于 {})",
+                            key.fingerprint(HashAlg::Sha256),
+                            path.display()
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "ssh: 无法记录 {host}:{port} 的 host key 到 {}:{e}(本次仍继续)",
+                            path.display()
+                        );
+                        true
+                    }
                 }
             }
-        }
-        Err(KeyError::KeyChanged { line }) => {
-            tracing::error!(
-                "ssh: {host}:{port} 的 HOST KEY 已变化!现指纹 {},与 {} 第 {line} 行不符 \
+            Err(KeyError::KeyChanged { line }) => {
+                tracing::error!(
+                    "ssh: {host}:{port} 的 HOST KEY 已变化!现指纹 {},与 {} 第 {line} 行不符 \
                  —— 可能是中间人攻击,也可能主机重装过。确认无误后更新该行再重连。",
-                key.fingerprint(HashAlg::Sha256),
-                path.display()
-            );
-            false
-        }
-        Err(e) => {
-            tracing::error!("ssh: 读 known_hosts {} 失败:{e}(拒绝连接)", path.display());
-            false
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Privilege escalation (`become` / sudo) & SSH options
-// ---------------------------------------------------------------------------
-
-/// Non-interactive `sudo` privilege escalation configuration.
-#[derive(Clone)]
-pub struct BecomeConfig {
-    /// Target user to escalate to (defaults to `"root"`).
-    pub user: String,
-    /// Optional `sudo` password (supplied over stdin ONLY when sudo prompts;
-    /// never placed on command line, never logged).
-    pub password: Option<String>,
-}
-
-impl BecomeConfig {
-    pub fn root(password: Option<String>) -> Self {
-        Self {
-            user: "root".to_string(),
-            password,
+                    key.fingerprint(HashAlg::Sha256),
+                    path.display()
+                );
+                false
+            }
+            Err(e) => {
+                tracing::error!("ssh: 读 known_hosts {} 失败:{e}(拒绝连接)", path.display());
+                false
+            }
         }
     }
-}
 
-impl fmt::Debug for BecomeConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BecomeConfig")
-            .field("user", &self.user)
-            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
-            .finish()
+    // ---------------------------------------------------------------------------
+    // Privilege escalation (`become` / sudo) & SSH options
+    // ---------------------------------------------------------------------------
+
+    /// Non-interactive `sudo` privilege escalation configuration.
+    #[derive(Clone)]
+    pub struct BecomeConfig {
+        /// Target user to escalate to (defaults to `"root"`).
+        pub user: String,
+        /// Optional `sudo` password (supplied over stdin ONLY when sudo prompts;
+        /// never placed on command line, never logged).
+        pub password: Option<String>,
     }
-}
 
-/// SSH authentication method. Password or a private-key file (with optional
-/// passphrase) — the latter is the norm for fleets that disable password auth.
-#[derive(Clone)]
-pub enum SshAuth {
-    Password(String),
-    Key {
-        path: PathBuf,
-        passphrase: Option<String>,
-    },
-}
-
-impl fmt::Debug for SshAuth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SshAuth::Password(_) => f.write_str("SshAuth::Password(<redacted>)"),
-            SshAuth::Key { path, passphrase } => f
-                .debug_struct("SshAuth::Key")
-                .field("path", path)
-                .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
-                .finish(),
+    impl BecomeConfig {
+        pub fn root(password: Option<String>) -> Self {
+            Self {
+                user: "root".to_string(),
+                password,
+            }
         }
     }
-}
 
-/// Connection & execution options for [`SshExecutor`].
-#[derive(Debug, Clone)]
-pub struct SshOptions {
-    pub host_key: HostKeyPolicy,
-    pub become_cfg: Option<BecomeConfig>,
-    /// Periodic SSH keepalive interval. `None` disables keepalive.
-    pub keepalive_interval: Option<Duration>,
-    /// Max unacknowledged keepalive probes before disconnecting.
-    pub keepalive_max: usize,
-}
+    impl fmt::Debug for BecomeConfig {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("BecomeConfig")
+                .field("user", &self.user)
+                .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+                .finish()
+        }
+    }
 
-impl Default for SshOptions {
-    fn default() -> Self {
-        let keepalive_secs = std::env::var("CRATER_SSH_KEEPALIVE_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(DEFAULT_KEEPALIVE_SECS);
-        let keepalive_interval = if keepalive_secs == 0 {
-            None
+    /// SSH authentication method. Password or a private-key file (with optional
+    /// passphrase) — the latter is the norm for fleets that disable password auth.
+    #[derive(Clone)]
+    pub enum SshAuth {
+        Password(String),
+        Key {
+            path: PathBuf,
+            passphrase: Option<String>,
+        },
+    }
+
+    impl fmt::Debug for SshAuth {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                SshAuth::Password(_) => f.write_str("SshAuth::Password(<redacted>)"),
+                SshAuth::Key { path, passphrase } => f
+                    .debug_struct("SshAuth::Key")
+                    .field("path", path)
+                    .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
+                    .finish(),
+            }
+        }
+    }
+
+    /// Connection & execution options for [`SshExecutor`].
+    #[derive(Debug, Clone)]
+    pub struct SshOptions {
+        pub host_key: HostKeyPolicy,
+        pub become_cfg: Option<BecomeConfig>,
+        /// Periodic SSH keepalive interval. `None` disables keepalive.
+        pub keepalive_interval: Option<Duration>,
+        /// Max unacknowledged keepalive probes before disconnecting.
+        pub keepalive_max: usize,
+    }
+
+    impl Default for SshOptions {
+        fn default() -> Self {
+            let keepalive_secs = std::env::var("CRATER_SSH_KEEPALIVE_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(DEFAULT_KEEPALIVE_SECS);
+            let keepalive_interval = if keepalive_secs == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(keepalive_secs))
+            };
+            Self {
+                host_key: HostKeyPolicy::default(),
+                become_cfg: None,
+                keepalive_interval,
+                keepalive_max: DEFAULT_KEEPALIVE_MAX,
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // SSH executor (russh 0.65 + russh-sftp 4.0)
+    // ---------------------------------------------------------------------------
+
+    struct ClientHandler {
+        host: String,
+        port: u16,
+        policy: HostKeyPolicy,
+    }
+
+    impl client::Handler for ClientHandler {
+        type Error = russh::Error;
+
+        // russh 0.65: `check_server_key` receives `PublicKeyOrCertificate`.
+        async fn check_server_key(
+            &mut self,
+            server_public_key: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
+                return Ok(false);
+            };
+            Ok(verify_host_key_with_policy(
+                &self.host,
+                self.port,
+                key,
+                &self.policy,
+            ))
+        }
+    }
+
+    #[derive(Clone)]
+    struct SshEndpoint {
+        host: String,
+        port: u16,
+        user: String,
+        auth: SshAuth,
+        options: SshOptions,
+    }
+
+    /// Agentless executor: drives a remote target over SSH/SFTP.
+    pub struct SshExecutor {
+        handle: RwLock<client::Handle<ClientHandler>>,
+        endpoint: SshEndpoint,
+        label: String,
+    }
+
+    /// Build the wrapped remote command when `become` is enabled.
+    /// Returns `(command_to_exec, optional_prompt_marker)`.
+    fn wrap_become_command(cmd: &str, become_cfg: &BecomeConfig) -> (String, Option<String>) {
+        let target_user = if become_cfg.user.trim().is_empty() {
+            "root"
         } else {
-            Some(Duration::from_secs(keepalive_secs))
+            become_cfg.user.trim()
         };
-        Self {
-            host_key: HostKeyPolicy::default(),
-            become_cfg: None,
-            keepalive_interval,
-            keepalive_max: DEFAULT_KEEPALIVE_MAX,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SSH executor (russh 0.65 + russh-sftp 4.0)
-// ---------------------------------------------------------------------------
-
-struct ClientHandler {
-    host: String,
-    port: u16,
-    policy: HostKeyPolicy,
-}
-
-impl client::Handler for ClientHandler {
-    type Error = russh::Error;
-
-    // russh 0.65: `check_server_key` receives `PublicKeyOrCertificate`.
-    async fn check_server_key(
-        &mut self,
-        server_public_key: &PublicKeyOrCertificate,
-    ) -> Result<bool, Self::Error> {
-        let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
-            return Ok(false);
-        };
-        Ok(verify_host_key_with_policy(
-            &self.host,
-            self.port,
-            key,
-            &self.policy,
-        ))
-    }
-}
-
-#[derive(Clone)]
-struct SshEndpoint {
-    host: String,
-    port: u16,
-    user: String,
-    auth: SshAuth,
-    options: SshOptions,
-}
-
-/// Agentless executor: drives a remote target over SSH/SFTP.
-pub struct SshExecutor {
-    handle: RwLock<client::Handle<ClientHandler>>,
-    endpoint: SshEndpoint,
-    label: String,
-}
-
-/// Build the wrapped remote command when `become` is enabled.
-/// Returns `(command_to_exec, optional_prompt_marker)`.
-fn wrap_become_command(cmd: &str, become_cfg: &BecomeConfig) -> (String, Option<String>) {
-    let target_user = if become_cfg.user.trim().is_empty() {
-        "root"
-    } else {
-        become_cfg.user.trim()
-    };
-    let uq = sh_quote(target_user);
-    let cq = sh_quote(cmd);
-    if become_cfg.password.is_some() {
-        let prompt = format!("CRATER_SUDO_PROMPT_{}:", unique_token());
-        let pq = sh_quote(&prompt);
-        // `-S` reads password from stdin only when sudo requires authentication;
-        // `-p` emits our unique marker on stderr so we deliver the password
-        // strictly on demand (never leaking into child stdin if NOPASSWD).
-        let wrapped = format!("sudo -S -p {pq} -u {uq} -- sh -c {cq}");
-        (wrapped, Some(prompt))
-    } else {
-        let wrapped = format!("sudo -n -u {uq} -- sh -c {cq}");
-        (wrapped, None)
-    }
-}
-
-/// Remove all occurrences of `marker` bytes from `buf`, returning how many
-/// occurrences were found.
-fn strip_prompt_marker(buf: &mut Vec<u8>, marker: &[u8]) -> usize {
-    if marker.is_empty() || buf.len() < marker.len() {
-        return 0;
-    }
-    let mut count = 0usize;
-    let mut out = Vec::with_capacity(buf.len());
-    let mut i = 0usize;
-    while i < buf.len() {
-        if i + marker.len() <= buf.len() && &buf[i..i + marker.len()] == marker {
-            count += 1;
-            i += marker.len();
+        let uq = sh_quote(target_user);
+        let cq = sh_quote(cmd);
+        if become_cfg.password.is_some() {
+            let prompt = format!("CRATER_SUDO_PROMPT_{}:", unique_token());
+            let pq = sh_quote(&prompt);
+            // `-S` reads password from stdin only when sudo requires authentication;
+            // `-p` emits our unique marker on stderr so we deliver the password
+            // strictly on demand (never leaking into child stdin if NOPASSWD).
+            let wrapped = format!("sudo -S -p {pq} -u {uq} -- sh -c {cq}");
+            (wrapped, Some(prompt))
         } else {
-            out.push(buf[i]);
-            i += 1;
+            let wrapped = format!("sudo -n -u {uq} -- sh -c {cq}");
+            (wrapped, None)
         }
     }
-    if count > 0 {
-        *buf = out;
-    }
-    count
-}
 
-/// Build the elevated promote command that creates target parent directories,
-/// converges file ownership to `--become-user` and its primary group *before*
-/// moving into place, and atomically replaces `dest`.
-fn build_become_promote_cmd(stage: &str, dest: &str) -> String {
-    let q_stage = sh_quote(stage);
-    let q_dest = sh_quote(dest);
-    format!(
+    /// Remove all occurrences of `marker` bytes from `buf`, returning how many
+    /// occurrences were found.
+    fn strip_prompt_marker(buf: &mut Vec<u8>, marker: &[u8]) -> usize {
+        if marker.is_empty() || buf.len() < marker.len() {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut out = Vec::with_capacity(buf.len());
+        let mut i = 0usize;
+        while i < buf.len() {
+            if i + marker.len() <= buf.len() && &buf[i..i + marker.len()] == marker {
+                count += 1;
+                i += marker.len();
+            } else {
+                out.push(buf[i]);
+                i += 1;
+            }
+        }
+        if count > 0 {
+            *buf = out;
+        }
+        count
+    }
+
+    /// Build the elevated promote command that creates target parent directories,
+    /// converges file ownership to `--become-user` and its primary group *before*
+    /// moving into place, and atomically replaces `dest`.
+    fn build_become_promote_cmd(stage: &str, dest: &str) -> String {
+        let q_stage = sh_quote(stage);
+        let q_dest = sh_quote(dest);
+        format!(
         "mkdir -p \"$(dirname {q_dest})\" && chown \"$(id -u):$(id -g)\" {q_stage} && mv -f {q_stage} {q_dest}"
     )
-}
-
-impl SshExecutor {
-    /// Connect with a password using default options (kept for call-site stability).
-    pub async fn connect(host: &str, port: u16, user: &str, password: &str) -> crate::Result<Self> {
-        Self::connect_auth(host, port, user, &SshAuth::Password(password.to_string())).await
     }
 
-    /// Connect with an explicit auth method and default options.
-    pub async fn connect_auth(
-        host: &str,
-        port: u16,
-        user: &str,
-        auth: &SshAuth,
-    ) -> crate::Result<Self> {
-        Self::connect_with_options(host, port, user, auth, SshOptions::default()).await
-    }
+    impl SshExecutor {
+        /// Connect with a password using default options (kept for call-site stability).
+        pub async fn connect(
+            host: &str,
+            port: u16,
+            user: &str,
+            password: &str,
+        ) -> crate::Result<Self> {
+            Self::connect_auth(host, port, user, &SshAuth::Password(password.to_string())).await
+        }
 
-    /// Connect with explicit auth method and full [`SshOptions`] (strict
-    /// `known_hosts`, `become`, keepalive).
-    pub async fn connect_with_options(
-        host: &str,
-        port: u16,
-        user: &str,
-        auth: &SshAuth,
-        options: SshOptions,
-    ) -> crate::Result<Self> {
-        options.host_key.validate_before_connect()?;
-        let endpoint = SshEndpoint {
-            host: host.to_string(),
-            port,
-            user: user.to_string(),
-            auth: auth.clone(),
-            options,
-        };
-        let handle = Self::dial(&endpoint).await?;
-        Ok(Self {
-            handle: RwLock::new(handle),
-            endpoint,
-            label: format!("{user}@{host}:{port}"),
-        })
-    }
+        /// Connect with an explicit auth method and default options.
+        pub async fn connect_auth(
+            host: &str,
+            port: u16,
+            user: &str,
+            auth: &SshAuth,
+        ) -> crate::Result<Self> {
+            Self::connect_with_options(host, port, user, auth, SshOptions::default()).await
+        }
 
-    async fn dial(ep: &SshEndpoint) -> crate::Result<client::Handle<ClientHandler>> {
-        let config = Arc::new(client::Config {
-            keepalive_interval: ep.options.keepalive_interval,
-            keepalive_max: ep.options.keepalive_max,
-            ..client::Config::default()
-        });
-        let handler = ClientHandler {
-            host: ep.host.clone(),
-            port: ep.port,
-            policy: ep.options.host_key.clone(),
-        };
-        let mut handle = client::connect(config, (ep.host.as_str(), ep.port), handler)
-            .await
-            .map_err(|e| anyhow::anyhow!("ssh connect {}:{} failed: {e}", ep.host, ep.port))?;
-        let auth_res = match &ep.auth {
-            SshAuth::Password(pw) => {
-                handle
-                    .authenticate_password(&ep.user, pw)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "ssh auth error for {}@{}: {}",
-                            ep.user,
-                            ep.host,
-                            redact_secret(&e.to_string(), pw)
-                        )
-                    })?
-            }
-            SshAuth::Key { path, passphrase } => {
-                let key = russh::keys::load_secret_key(path, passphrase.as_deref())
-                    .map_err(|e| anyhow::anyhow!("load ssh key {}: {e}", path.display()))?;
-                let hash_alg = if key.algorithm().is_rsa() {
+        /// Connect with explicit auth method and full [`SshOptions`] (strict
+        /// `known_hosts`, `become`, keepalive).
+        pub async fn connect_with_options(
+            host: &str,
+            port: u16,
+            user: &str,
+            auth: &SshAuth,
+            options: SshOptions,
+        ) -> crate::Result<Self> {
+            options.host_key.validate_before_connect()?;
+            let endpoint = SshEndpoint {
+                host: host.to_string(),
+                port,
+                user: user.to_string(),
+                auth: auth.clone(),
+                options,
+            };
+            let handle = Self::dial(&endpoint).await?;
+            Ok(Self {
+                handle: RwLock::new(handle),
+                endpoint,
+                label: format!("{user}@{host}:{port}"),
+            })
+        }
+
+        async fn dial(ep: &SshEndpoint) -> crate::Result<client::Handle<ClientHandler>> {
+            let config = Arc::new(client::Config {
+                keepalive_interval: ep.options.keepalive_interval,
+                keepalive_max: ep.options.keepalive_max,
+                ..client::Config::default()
+            });
+            let handler = ClientHandler {
+                host: ep.host.clone(),
+                port: ep.port,
+                policy: ep.options.host_key.clone(),
+            };
+            let mut handle = client::connect(config, (ep.host.as_str(), ep.port), handler)
+                .await
+                .map_err(|e| anyhow::anyhow!("ssh connect {}:{} failed: {e}", ep.host, ep.port))?;
+            let auth_res = match &ep.auth {
+                SshAuth::Password(pw) => {
                     handle
-                        .best_supported_rsa_hash()
+                        .authenticate_password(&ep.user, pw)
                         .await
-                        .ok()
-                        .flatten()
-                        .flatten()
-                } else {
-                    None
-                };
-                let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
-                handle
-                    .authenticate_publickey(&ep.user, key_with_alg)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!("ssh key auth error for {}@{}: {e}", ep.user, ep.host)
-                    })?
-            }
-        };
-        if !auth_res.success() {
-            anyhow::bail!(
-                "ssh authentication failed for {}@{} (check password/key)",
-                ep.user,
-                ep.host
-            );
-        }
-        Ok(handle)
-    }
-
-    /// Re-establish the SSH session after a transient network drop.
-    async fn reconnect(&self) -> crate::Result<()> {
-        let mut guard = self.handle.write().await;
-        if !guard.is_closed() {
-            // Another concurrent caller may already have reconnected; double-check
-            // by attempting to open and close nothing only if still closed.
-        }
-        let fresh = Self::dial(&self.endpoint).await?;
-        *guard = fresh;
-        tracing::info!("ssh: 已重新连接到 {}", self.label);
-        Ok(())
-    }
-
-    async fn open_session_channel(&self) -> crate::Result<russh::Channel<client::Msg>> {
-        let guard = self.handle.read().await;
-        guard
-            .channel_open_session()
-            .await
-            .map_err(|e| anyhow::anyhow!("ssh channel open failed on {}: {e}", self.label))
-    }
-
-    async fn open_sftp(&self) -> crate::Result<SftpSession> {
-        let channel = self.open_session_channel().await?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| anyhow::anyhow!("sftp subsystem request failed: {e}"))?;
-        let cfg = russh_sftp::client::Config {
-            request_timeout_secs: SFTP_REQUEST_TIMEOUT_SECS,
-            ..Default::default()
-        };
-        SftpSession::new_with_config(channel.into_stream(), cfg)
-            .await
-            .map_err(|e| anyhow::anyhow!("sftp session init failed: {e}"))
-    }
-
-    /// Run a command directly as the SSH login user (never wrapped with `sudo`).
-    async fn exec_unprivileged(&self, cmd: &str) -> crate::Result<CmdOutput> {
-        let mut channel = self.open_session_channel().await?;
-        channel.exec(true, cmd).await?;
-
-        let mut code: Option<i32> = None;
-        let mut stdout: Vec<u8> = Vec::new();
-        let mut stderr: Vec<u8> = Vec::new();
-
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { ref data } => stdout.extend_from_slice(data),
-                ChannelMsg::ExtendedData { ref data, ext } => {
-                    if ext == 1 {
-                        stderr.extend_from_slice(data);
-                    } else {
-                        stdout.extend_from_slice(data);
-                    }
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "ssh auth error for {}@{}: {}",
+                                ep.user,
+                                ep.host,
+                                redact_secret(&e.to_string(), pw)
+                            )
+                        })?
                 }
-                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
-                _ => {}
+                SshAuth::Key { path, passphrase } => {
+                    let key = russh::keys::load_secret_key(path, passphrase.as_deref())
+                        .map_err(|e| anyhow::anyhow!("load ssh key {}: {e}", path.display()))?;
+                    let hash_alg = if key.algorithm().is_rsa() {
+                        handle
+                            .best_supported_rsa_hash()
+                            .await
+                            .ok()
+                            .flatten()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
+                    handle
+                        .authenticate_publickey(&ep.user, key_with_alg)
+                        .await
+                        .map_err(|e| {
+                            anyhow::anyhow!("ssh key auth error for {}@{}: {e}", ep.user, ep.host)
+                        })?
+                }
+            };
+            if !auth_res.success() {
+                anyhow::bail!(
+                    "ssh authentication failed for {}@{} (check password/key)",
+                    ep.user,
+                    ep.host
+                );
             }
+            Ok(handle)
         }
 
-        Ok(CmdOutput {
-            code: code.unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        })
-    }
+        /// Re-establish the SSH session after a transient network drop.
+        async fn reconnect(&self) -> crate::Result<()> {
+            let mut guard = self.handle.write().await;
+            if !guard.is_closed() {
+                // Another concurrent caller may already have reconnected; double-check
+                // by attempting to open and close nothing only if still closed.
+            }
+            let fresh = Self::dial(&self.endpoint).await?;
+            *guard = fresh;
+            tracing::info!("ssh: 已重新连接到 {}", self.label);
+            Ok(())
+        }
 
-    /// Run a command with `become` (`sudo`) when configured, delivering any
-    /// password strictly over stdin on sudo's prompt marker and redacting it
-    /// from all outputs.
-    async fn exec_with_become(&self, cmd: &str, cfg: &BecomeConfig) -> crate::Result<CmdOutput> {
-        let (wrapped, prompt_marker) = wrap_become_command(cmd, cfg);
-        let mut channel = self.open_session_channel().await?;
-        channel.exec(true, wrapped.as_str()).await?;
+        async fn open_session_channel(&self) -> crate::Result<russh::Channel<client::Msg>> {
+            let guard = self.handle.read().await;
+            guard
+                .channel_open_session()
+                .await
+                .map_err(|e| anyhow::anyhow!("ssh channel open failed on {}: {e}", self.label))
+        }
 
-        let mut code: Option<i32> = None;
-        let mut stdout: Vec<u8> = Vec::new();
-        let mut stderr: Vec<u8> = Vec::new();
-        let mut pw_sent = false;
-        let marker_bytes = prompt_marker.as_deref().map(str::as_bytes);
+        async fn open_sftp(&self) -> crate::Result<SftpSession> {
+            let channel = self.open_session_channel().await?;
+            channel
+                .request_subsystem(true, "sftp")
+                .await
+                .map_err(|e| anyhow::anyhow!("sftp subsystem request failed: {e}"))?;
+            let cfg = russh_sftp::client::Config {
+                request_timeout_secs: SFTP_REQUEST_TIMEOUT_SECS,
+                ..Default::default()
+            };
+            SftpSession::new_with_config(channel.into_stream(), cfg)
+                .await
+                .map_err(|e| anyhow::anyhow!("sftp session init failed: {e}"))
+        }
 
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { ref data } => stdout.extend_from_slice(data),
-                ChannelMsg::ExtendedData { ref data, ext } => {
-                    if ext == 1 {
-                        stderr.extend_from_slice(data);
-                        if let (Some(marker), Some(pw)) = (marker_bytes, cfg.password.as_deref()) {
-                            let hits = strip_prompt_marker(&mut stderr, marker);
-                            if hits > 0 {
-                                if pw_sent {
-                                    let _ = channel.eof().await;
-                                    let _ = channel.close().await;
-                                    anyhow::bail!(
+        /// Run a command directly as the SSH login user (never wrapped with `sudo`).
+        async fn exec_unprivileged(&self, cmd: &str) -> crate::Result<CmdOutput> {
+            let mut channel = self.open_session_channel().await?;
+            channel.exec(true, cmd).await?;
+
+            let mut code: Option<i32> = None;
+            let mut stdout: Vec<u8> = Vec::new();
+            let mut stderr: Vec<u8> = Vec::new();
+
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { ref data } => stdout.extend_from_slice(data),
+                    ChannelMsg::ExtendedData { ref data, ext } => {
+                        if ext == 1 {
+                            stderr.extend_from_slice(data);
+                        } else {
+                            stdout.extend_from_slice(data);
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
+                    _ => {}
+                }
+            }
+
+            Ok(CmdOutput {
+                code: code.unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            })
+        }
+
+        /// Run a command with `become` (`sudo`) when configured, delivering any
+        /// password strictly over stdin on sudo's prompt marker and redacting it
+        /// from all outputs.
+        async fn exec_with_become(
+            &self,
+            cmd: &str,
+            cfg: &BecomeConfig,
+        ) -> crate::Result<CmdOutput> {
+            let (wrapped, prompt_marker) = wrap_become_command(cmd, cfg);
+            let mut channel = self.open_session_channel().await?;
+            channel.exec(true, wrapped.as_str()).await?;
+
+            let mut code: Option<i32> = None;
+            let mut stdout: Vec<u8> = Vec::new();
+            let mut stderr: Vec<u8> = Vec::new();
+            let mut pw_sent = false;
+            let marker_bytes = prompt_marker.as_deref().map(str::as_bytes);
+
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { ref data } => stdout.extend_from_slice(data),
+                    ChannelMsg::ExtendedData { ref data, ext } => {
+                        if ext == 1 {
+                            stderr.extend_from_slice(data);
+                            if let (Some(marker), Some(pw)) =
+                                (marker_bytes, cfg.password.as_deref())
+                            {
+                                let hits = strip_prompt_marker(&mut stderr, marker);
+                                if hits > 0 {
+                                    if pw_sent {
+                                        let _ = channel.eof().await;
+                                        let _ = channel.close().await;
+                                        anyhow::bail!(
                                         "sudo 提权认证失败(请检查 --become-password / become_password)"
                                     );
+                                    }
+                                    let mut line = Vec::with_capacity(pw.len() + 1);
+                                    line.extend_from_slice(pw.as_bytes());
+                                    line.push(b'\n');
+                                    channel.data(&line[..]).await.map_err(|e| {
+                                        anyhow::anyhow!("sudo 密码写入 stdin 失败: {e}")
+                                    })?;
+                                    pw_sent = true;
                                 }
-                                let mut line = Vec::with_capacity(pw.len() + 1);
-                                line.extend_from_slice(pw.as_bytes());
-                                line.push(b'\n');
-                                channel.data(&line[..]).await.map_err(|e| {
-                                    anyhow::anyhow!("sudo 密码写入 stdin 失败: {e}")
-                                })?;
-                                pw_sent = true;
                             }
+                        } else {
+                            stdout.extend_from_slice(data);
                         }
-                    } else {
-                        stdout.extend_from_slice(data);
                     }
+                    ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
+                    _ => {}
                 }
-                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
-                _ => {}
             }
+
+            let mut out_str = String::from_utf8_lossy(&stdout).into_owned();
+            let mut err_str = String::from_utf8_lossy(&stderr).into_owned();
+            if let Some(pw) = cfg.password.as_deref() {
+                out_str = redact_secret(&out_str, pw);
+                err_str = redact_secret(&err_str, pw);
+            }
+
+            Ok(CmdOutput {
+                code: code.unwrap_or(-1),
+                stdout: out_str,
+                stderr: err_str,
+            })
         }
 
-        let mut out_str = String::from_utf8_lossy(&stdout).into_owned();
-        let mut err_str = String::from_utf8_lossy(&stderr).into_owned();
-        if let Some(pw) = cfg.password.as_deref() {
-            out_str = redact_secret(&out_str, pw);
-            err_str = redact_secret(&err_str, pw);
-        }
-
-        Ok(CmdOutput {
-            code: code.unwrap_or(-1),
-            stdout: out_str,
-            stderr: err_str,
-        })
-    }
-
-    /// Upload an arbitrary `AsyncRead` stream via SFTP to `remote_dest` (created
-    /// with `attrs`), flushing and closing cleanly.
-    async fn sftp_stream_upload<R: tokio::io::AsyncRead + Unpin>(
-        &self,
-        sftp: &SftpSession,
-        mut reader: R,
-        remote_dest: &str,
-        attrs: FileAttributes,
-    ) -> crate::Result<()> {
-        let mut file = sftp
-            .open_with_flags_and_attributes(
-                remote_dest,
-                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-                attrs,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("sftp open {remote_dest} for write failed: {e}"))?;
-        let mut buf = vec![0u8; STREAM_CHUNK];
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])
+        /// Upload an arbitrary `AsyncRead` stream via SFTP to `remote_dest` (created
+        /// with `attrs`), flushing and closing cleanly.
+        async fn sftp_stream_upload<R: tokio::io::AsyncRead + Unpin>(
+            &self,
+            sftp: &SftpSession,
+            mut reader: R,
+            remote_dest: &str,
+            attrs: FileAttributes,
+        ) -> crate::Result<()> {
+            let mut file = sftp
+                .open_with_flags_and_attributes(
+                    remote_dest,
+                    OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                    attrs,
+                )
                 .await
-                .map_err(|e| anyhow::anyhow!("sftp write {remote_dest} failed: {e}"))?;
-        }
-        file.flush()
-            .await
-            .map_err(|e| anyhow::anyhow!("sftp flush {remote_dest} failed: {e}"))?;
-        file.shutdown()
-            .await
-            .map_err(|e| anyhow::anyhow!("sftp close {remote_dest} failed: {e}"))?;
-        Ok(())
-    }
-
-    /// Streaming fallback upload over a single SSH exec channel (`cat > dest`),
-    /// sending 256 KiB chunks so memory stays bounded even without SFTP.
-    async fn exec_stream_upload<R: tokio::io::AsyncRead + Unpin>(
-        &self,
-        mut reader: R,
-        remote_dest: &str,
-        private_mode: bool,
-    ) -> crate::Result<()> {
-        let q = sh_quote(remote_dest);
-        let cmd = if private_mode {
-            format!("umask 077 && mkdir -p \"$(dirname {q})\" && cat > {q}")
-        } else {
-            format!("mkdir -p \"$(dirname {q})\" && cat > {q}")
-        };
-        let mut channel = self.open_session_channel().await?;
-        channel.exec(true, cmd.as_str()).await?;
-
-        let mut buf = vec![0u8; STREAM_CHUNK];
-        loop {
-            let n = reader.read(&mut buf).await?;
-            if n == 0 {
-                break;
+                .map_err(|e| anyhow::anyhow!("sftp open {remote_dest} for write failed: {e}"))?;
+            let mut buf = vec![0u8; STREAM_CHUNK];
+            loop {
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n])
+                    .await
+                    .map_err(|e| anyhow::anyhow!("sftp write {remote_dest} failed: {e}"))?;
             }
-            channel
-                .data(&buf[..n])
+            file.flush()
                 .await
-                .map_err(|e| anyhow::anyhow!("ssh stream to {remote_dest} failed: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("sftp flush {remote_dest} failed: {e}"))?;
+            file.shutdown()
+                .await
+                .map_err(|e| anyhow::anyhow!("sftp close {remote_dest} failed: {e}"))?;
+            Ok(())
         }
-        channel.eof().await?;
 
-        let mut code: Option<i32> = None;
-        let mut stderr: Vec<u8> = Vec::new();
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::ExtendedData { ref data, ext: 1 } => stderr.extend_from_slice(data),
-                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
-                _ => {}
-            }
-        }
-        let code = code.unwrap_or(-1);
-        if code != 0 {
-            let _ = self.exec_unprivileged(&format!("rm -f {q}")).await;
-            anyhow::bail!(
-                "write_file {remote_dest} failed (code {code}): {}",
-                String::from_utf8_lossy(&stderr).trim()
-            );
-        }
-        Ok(())
-    }
-
-    /// Core streaming upload used by both `put_file` (from disk) and
-    /// `write_file` (from memory slice).
-    async fn upload_reader<R: tokio::io::AsyncRead + Unpin>(
-        &self,
-        reader: R,
-        path: &str,
-    ) -> crate::Result<()> {
-        let tok = unique_token();
-        let q_path = sh_quote(path);
-
-        if self.endpoint.options.become_cfg.is_some() {
-            // Privileged destination may be inside a root-only 0700 directory:
-            // stream to a private 0600 staging file as the SSH login user via
-            // SFTP (or streaming cat fallback), then atomically move via sudo.
-            let stage = format!("/tmp/.crater-stage-{tok}");
-            let q_stage = sh_quote(&stage);
-            let attrs = FileAttributes {
-                permissions: Some(0o600),
-                ..FileAttributes::empty()
+        /// Streaming fallback upload over a single SSH exec channel (`cat > dest`),
+        /// sending 256 KiB chunks so memory stays bounded even without SFTP.
+        async fn exec_stream_upload<R: tokio::io::AsyncRead + Unpin>(
+            &self,
+            mut reader: R,
+            remote_dest: &str,
+            private_mode: bool,
+        ) -> crate::Result<()> {
+            let q = sh_quote(remote_dest);
+            let cmd = if private_mode {
+                format!("umask 077 && mkdir -p \"$(dirname {q})\" && cat > {q}")
+            } else {
+                format!("mkdir -p \"$(dirname {q})\" && cat > {q}")
             };
-            match self.open_sftp().await {
-                Ok(sftp) => {
-                    let res = self.sftp_stream_upload(&sftp, reader, &stage, attrs).await;
-                    let _ = sftp.close().await;
-                    if let Err(e) = res {
-                        let _ = self.exec_unprivileged(&format!("rm -f {q_stage}")).await;
-                        return Err(e);
+            let mut channel = self.open_session_channel().await?;
+            channel.exec(true, cmd.as_str()).await?;
+
+            let mut buf = vec![0u8; STREAM_CHUNK];
+            loop {
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                channel
+                    .data(&buf[..n])
+                    .await
+                    .map_err(|e| anyhow::anyhow!("ssh stream to {remote_dest} failed: {e}"))?;
+            }
+            channel.eof().await?;
+
+            let mut code: Option<i32> = None;
+            let mut stderr: Vec<u8> = Vec::new();
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::ExtendedData { ref data, ext: 1 } => stderr.extend_from_slice(data),
+                    ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
+                    _ => {}
+                }
+            }
+            let code = code.unwrap_or(-1);
+            if code != 0 {
+                let _ = self.exec_unprivileged(&format!("rm -f {q}")).await;
+                anyhow::bail!(
+                    "write_file {remote_dest} failed (code {code}): {}",
+                    String::from_utf8_lossy(&stderr).trim()
+                );
+            }
+            Ok(())
+        }
+
+        /// Core streaming upload used by both `put_file` (from disk) and
+        /// `write_file` (from memory slice).
+        async fn upload_reader<R: tokio::io::AsyncRead + Unpin>(
+            &self,
+            reader: R,
+            path: &str,
+        ) -> crate::Result<()> {
+            let tok = unique_token();
+            let q_path = sh_quote(path);
+
+            if self.endpoint.options.become_cfg.is_some() {
+                // Privileged destination may be inside a root-only 0700 directory:
+                // stream to a private 0600 staging file as the SSH login user via
+                // SFTP (or streaming cat fallback), then atomically move via sudo.
+                let stage = format!("/tmp/.crater-stage-{tok}");
+                let q_stage = sh_quote(&stage);
+                let attrs = FileAttributes {
+                    permissions: Some(0o600),
+                    ..FileAttributes::empty()
+                };
+                match self.open_sftp().await {
+                    Ok(sftp) => {
+                        let res = self.sftp_stream_upload(&sftp, reader, &stage, attrs).await;
+                        let _ = sftp.close().await;
+                        if let Err(e) = res {
+                            let _ = self.exec_unprivileged(&format!("rm -f {q_stage}")).await;
+                            return Err(e);
+                        }
+                    }
+                    Err(_) => {
+                        self.exec_stream_upload(reader, &stage, true).await?;
                     }
                 }
-                Err(_) => {
-                    self.exec_stream_upload(reader, &stage, true).await?;
-                }
-            }
-            let promote = self.run(&build_become_promote_cmd(&stage, path)).await;
-            match promote {
-                Ok(out) if out.ok() => Ok(()),
-                Ok(out) => {
-                    self.cleanup_stage_file(&q_stage).await;
-                    anyhow::bail!(
-                        "write_file {path}:提权落位失败(code {}):{}",
-                        out.code,
-                        out.stderr.trim()
-                    );
-                }
-                Err(e) => {
-                    self.cleanup_stage_file(&q_stage).await;
-                    Err(e)
-                }
-            }
-        } else {
-            // Unprivileged destination: ensure parent dir, stream to sibling
-            // temp file via SFTP, then atomically rename into place (avoids
-            // ETXTBSY on running binaries and partial writes on failure).
-            let tmp = format!("{path}.crater-tmp.{tok}");
-            let q_tmp = sh_quote(&tmp);
-            match self.open_sftp().await {
-                Ok(sftp) => {
-                    let mk = self
-                        .exec_unprivileged(&format!("mkdir -p \"$(dirname {q_path})\""))
-                        .await?;
-                    if !mk.ok() {
-                        let _ = sftp.close().await;
+                let promote = self.run(&build_become_promote_cmd(&stage, path)).await;
+                match promote {
+                    Ok(out) if out.ok() => Ok(()),
+                    Ok(out) => {
+                        self.cleanup_stage_file(&q_stage).await;
                         anyhow::bail!(
-                            "write_file {path}:创建父目录失败(code {}):{}",
-                            mk.code,
-                            mk.stderr.trim()
+                            "write_file {path}:提权落位失败(code {}):{}",
+                            out.code,
+                            out.stderr.trim()
                         );
                     }
-                    if let Err(e) = self
-                        .sftp_stream_upload(&sftp, reader, &tmp, FileAttributes::empty())
-                        .await
-                    {
-                        let _ = sftp.remove_file(&tmp).await;
-                        let _ = sftp.close().await;
-                        return Err(e);
+                    Err(e) => {
+                        self.cleanup_stage_file(&q_stage).await;
+                        Err(e)
                     }
-                    // Try SFTP rename first (uses posix-rename@openssh.com when
-                    // available); fall back to `mv -f` if the server implements
-                    // strict SFTP v3 rename that refuses overwriting existing files.
-                    let renamed = sftp.rename(&tmp, path).await.is_ok();
-                    let _ = sftp.close().await;
-                    if !renamed {
+                }
+            } else {
+                // Unprivileged destination: ensure parent dir, stream to sibling
+                // temp file via SFTP, then atomically rename into place (avoids
+                // ETXTBSY on running binaries and partial writes on failure).
+                let tmp = format!("{path}.crater-tmp.{tok}");
+                let q_tmp = sh_quote(&tmp);
+                match self.open_sftp().await {
+                    Ok(sftp) => {
+                        let mk = self
+                            .exec_unprivileged(&format!("mkdir -p \"$(dirname {q_path})\""))
+                            .await?;
+                        if !mk.ok() {
+                            let _ = sftp.close().await;
+                            anyhow::bail!(
+                                "write_file {path}:创建父目录失败(code {}):{}",
+                                mk.code,
+                                mk.stderr.trim()
+                            );
+                        }
+                        if let Err(e) = self
+                            .sftp_stream_upload(&sftp, reader, &tmp, FileAttributes::empty())
+                            .await
+                        {
+                            let _ = sftp.remove_file(&tmp).await;
+                            let _ = sftp.close().await;
+                            return Err(e);
+                        }
+                        // Try SFTP rename first (uses posix-rename@openssh.com when
+                        // available); fall back to `mv -f` if the server implements
+                        // strict SFTP v3 rename that refuses overwriting existing files.
+                        let renamed = sftp.rename(&tmp, path).await.is_ok();
+                        let _ = sftp.close().await;
+                        if !renamed {
+                            let mv = self
+                                .exec_unprivileged(&format!("mv -f {q_tmp} {q_path}"))
+                                .await?;
+                            if !mv.ok() {
+                                let _ = self.exec_unprivileged(&format!("rm -f {q_tmp}")).await;
+                                anyhow::bail!(
+                                    "write_file {path}:临时文件重命名失败(code {}):{}",
+                                    mv.code,
+                                    mv.stderr.trim()
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(_) => {
+                        self.exec_stream_upload(reader, &tmp, false).await?;
                         let mv = self
                             .exec_unprivileged(&format!("mv -f {q_tmp} {q_path}"))
                             .await?;
@@ -1072,307 +1117,295 @@ impl SshExecutor {
                                 mv.stderr.trim()
                             );
                         }
+                        Ok(())
                     }
-                    Ok(())
-                }
-                Err(_) => {
-                    self.exec_stream_upload(reader, &tmp, false).await?;
-                    let mv = self
-                        .exec_unprivileged(&format!("mv -f {q_tmp} {q_path}"))
-                        .await?;
-                    if !mv.ok() {
-                        let _ = self.exec_unprivileged(&format!("rm -f {q_tmp}")).await;
-                        anyhow::bail!(
-                            "write_file {path}:临时文件重命名失败(code {}):{}",
-                            mv.code,
-                            mv.stderr.trim()
-                        );
-                    }
-                    Ok(())
                 }
             }
         }
-    }
 
-    async fn cleanup_stage_file(&self, q_stage: &str) {
-        let rm_cmd = format!("rm -f {q_stage}");
-        let unpriv = self.exec_unprivileged(&rm_cmd).await;
-        if !matches!(unpriv, Ok(ref o) if o.ok()) {
-            let _ = self.run(&rm_cmd).await;
+        async fn cleanup_stage_file(&self, q_stage: &str) {
+            let rm_cmd = format!("rm -f {q_stage}");
+            let unpriv = self.exec_unprivileged(&rm_cmd).await;
+            if !matches!(unpriv, Ok(ref o) if o.ok()) {
+                let _ = self.run(&rm_cmd).await;
+            }
         }
-    }
 
-    /// Download a remote file over SFTP into an `AsyncWrite` sink in bounded chunks.
-    async fn sftp_stream_download<W: tokio::io::AsyncWrite + Unpin>(
-        sftp: &SftpSession,
-        remote: &str,
-        mut writer: W,
-    ) -> crate::Result<()> {
-        let mut file = sftp
-            .open(remote)
-            .await
-            .map_err(|e| anyhow::anyhow!("sftp open {remote} for read failed: {e}"))?;
-        let mut buf = vec![0u8; STREAM_CHUNK];
-        loop {
-            let n = file
-                .read(&mut buf)
+        /// Download a remote file over SFTP into an `AsyncWrite` sink in bounded chunks.
+        async fn sftp_stream_download<W: tokio::io::AsyncWrite + Unpin>(
+            sftp: &SftpSession,
+            remote: &str,
+            mut writer: W,
+        ) -> crate::Result<()> {
+            let mut file = sftp
+                .open(remote)
                 .await
-                .map_err(|e| anyhow::anyhow!("sftp read {remote} failed: {e}"))?;
-            if n == 0 {
-                break;
+                .map_err(|e| anyhow::anyhow!("sftp open {remote} for read failed: {e}"))?;
+            let mut buf = vec![0u8; STREAM_CHUNK];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("sftp read {remote} failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n]).await?;
             }
-            writer.write_all(&buf[..n]).await?;
+            writer.flush().await?;
+            Ok(())
         }
-        writer.flush().await?;
-        Ok(())
-    }
 
-    /// Fallback streaming download over SSH exec (`cat <remote>`) when SFTP
-    /// subsystem is unavailable.
-    async fn exec_stream_download<W: tokio::io::AsyncWrite + Unpin>(
-        &self,
-        remote: &str,
-        mut writer: W,
-    ) -> crate::Result<()> {
-        let q = sh_quote(remote);
-        let base_cmd = format!("cat {q}");
-        let (exec_cmd, prompt_marker, become_pw) = match &self.endpoint.options.become_cfg {
-            Some(cfg) => {
-                let (w, p) = wrap_become_command(&base_cmd, cfg);
-                (w, p, cfg.password.clone())
-            }
-            None => (base_cmd, None, None),
-        };
-        let mut channel = self.open_session_channel().await?;
-        channel.exec(true, exec_cmd.as_str()).await?;
+        /// Fallback streaming download over SSH exec (`cat <remote>`) when SFTP
+        /// subsystem is unavailable.
+        async fn exec_stream_download<W: tokio::io::AsyncWrite + Unpin>(
+            &self,
+            remote: &str,
+            mut writer: W,
+        ) -> crate::Result<()> {
+            let q = sh_quote(remote);
+            let base_cmd = format!("cat {q}");
+            let (exec_cmd, prompt_marker, become_pw) = match &self.endpoint.options.become_cfg {
+                Some(cfg) => {
+                    let (w, p) = wrap_become_command(&base_cmd, cfg);
+                    (w, p, cfg.password.clone())
+                }
+                None => (base_cmd, None, None),
+            };
+            let mut channel = self.open_session_channel().await?;
+            channel.exec(true, exec_cmd.as_str()).await?;
 
-        let mut code: Option<i32> = None;
-        let mut stderr: Vec<u8> = Vec::new();
-        let mut pw_sent = false;
-        let marker_bytes = prompt_marker.as_deref().map(str::as_bytes);
+            let mut code: Option<i32> = None;
+            let mut stderr: Vec<u8> = Vec::new();
+            let mut pw_sent = false;
+            let marker_bytes = prompt_marker.as_deref().map(str::as_bytes);
 
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { ref data } => writer.write_all(data).await?,
-                ChannelMsg::ExtendedData { ref data, ext: 1 } => {
-                    stderr.extend_from_slice(data);
-                    if let (Some(marker), Some(pw)) = (marker_bytes, become_pw.as_deref()) {
-                        let hits = strip_prompt_marker(&mut stderr, marker);
-                        if hits > 0 {
-                            if pw_sent {
-                                let _ = channel.eof().await;
-                                let _ = channel.close().await;
-                                anyhow::bail!(
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { ref data } => writer.write_all(data).await?,
+                    ChannelMsg::ExtendedData { ref data, ext: 1 } => {
+                        stderr.extend_from_slice(data);
+                        if let (Some(marker), Some(pw)) = (marker_bytes, become_pw.as_deref()) {
+                            let hits = strip_prompt_marker(&mut stderr, marker);
+                            if hits > 0 {
+                                if pw_sent {
+                                    let _ = channel.eof().await;
+                                    let _ = channel.close().await;
+                                    anyhow::bail!(
                                     "sudo 提权认证失败(请检查 --become-password / become_password)"
                                 );
+                                }
+                                let mut line = Vec::with_capacity(pw.len() + 1);
+                                line.extend_from_slice(pw.as_bytes());
+                                line.push(b'\n');
+                                channel.data(&line[..]).await?;
+                                pw_sent = true;
                             }
-                            let mut line = Vec::with_capacity(pw.len() + 1);
-                            line.extend_from_slice(pw.as_bytes());
-                            line.push(b'\n');
-                            channel.data(&line[..]).await?;
-                            pw_sent = true;
                         }
                     }
+                    ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
+                    _ => {}
                 }
-                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
-                _ => {}
             }
-        }
-        writer.flush().await?;
-        let code = code.unwrap_or(-1);
-        if code != 0 {
-            let mut err_s = String::from_utf8_lossy(&stderr).into_owned();
-            if let Some(pw) = become_pw.as_deref() {
-                err_s = redact_secret(&err_s, pw);
+            writer.flush().await?;
+            let code = code.unwrap_or(-1);
+            if code != 0 {
+                let mut err_s = String::from_utf8_lossy(&stderr).into_owned();
+                if let Some(pw) = become_pw.as_deref() {
+                    err_s = redact_secret(&err_s, pw);
+                }
+                anyhow::bail!("fetch_file {remote} failed (code {code}): {}", err_s.trim());
             }
-            anyhow::bail!("fetch_file {remote} failed (code {code}): {}", err_s.trim());
+            Ok(())
         }
-        Ok(())
-    }
 
-    /// Run `self.run(cmd)`, automatically reconnecting if the SSH session
-    /// dropped during a long-running async poll loop.
-    async fn run_with_reconnect(&self, cmd: &str, max_retries: usize) -> crate::Result<CmdOutput> {
-        let mut attempts = 0usize;
-        loop {
-            match self.run(cmd).await {
-                Ok(out) => return Ok(out),
-                Err(e) => {
-                    attempts += 1;
-                    if attempts > max_retries {
-                        return Err(e);
-                    }
-                    let backoff = Duration::from_secs((attempts as u64 * 2).min(10));
-                    tracing::warn!(
+        /// Run `self.run(cmd)`, automatically reconnecting if the SSH session
+        /// dropped during a long-running async poll loop.
+        async fn run_with_reconnect(
+            &self,
+            cmd: &str,
+            max_retries: usize,
+        ) -> crate::Result<CmdOutput> {
+            let mut attempts = 0usize;
+            loop {
+                match self.run(cmd).await {
+                    Ok(out) => return Ok(out),
+                    Err(e) => {
+                        attempts += 1;
+                        if attempts > max_retries {
+                            return Err(e);
+                        }
+                        let backoff = Duration::from_secs((attempts as u64 * 2).min(10));
+                        tracing::warn!(
                         "ssh: 轮询连接中断({e}),{}s 后尝试第 {attempts}/{max_retries} 次重连...",
                         backoff.as_secs()
                     );
-                    tokio::time::sleep(backoff).await;
-                    let _ = self.reconnect().await;
+                        tokio::time::sleep(backoff).await;
+                        let _ = self.reconnect().await;
+                    }
                 }
             }
         }
     }
-}
 
-#[async_trait]
-impl Executor for SshExecutor {
-    async fn run(&self, cmd: &str) -> crate::Result<CmdOutput> {
-        match &self.endpoint.options.become_cfg {
-            Some(cfg) => self.exec_with_become(cmd, cfg).await,
-            None => self.exec_unprivileged(cmd).await,
-        }
-    }
-
-    /// Remote detached async execution + periodic polling + automatic SSH
-    /// reconnect, designed for multi-hour tasks (e.g. `samba:backup`,
-    /// 83k-file `samba:policy`, large DB dumps).
-    async fn run_async(
-        &self,
-        cmd: &str,
-        timeout_secs: u64,
-        poll_secs: u64,
-    ) -> crate::Result<CmdOutput> {
-        let tok = unique_token();
-        let job_dir = format!("/tmp/.crater-async-{tok}");
-        let script_path = format!("{job_dir}/run.sh");
-        let q_dir = sh_quote(&job_dir);
-
-        // 1. Create private job directory and upload script verbatim (no shell
-        //    double-escaping issues with quotes/newlines in `cmd`).
-        let mk = self
-            .run(&format!("mkdir -p {q_dir} && chmod 700 {q_dir}"))
-            .await?;
-        if !mk.ok() {
-            anyhow::bail!(
-                "run_async:创建远端作业目录失败(code {}):{}",
-                mk.code,
-                mk.stderr.trim()
-            );
-        }
-        self.write_file(&script_path, cmd.as_bytes()).await?;
-        let ch = self
-            .run(&format!("chmod 700 {}", sh_quote(&script_path)))
-            .await?;
-        if !ch.ok() {
-            let _ = self.run(&format!("rm -rf {q_dir}")).await;
-            anyhow::bail!(
-                "run_async:设置脚本权限失败(code {}):{}",
-                ch.code,
-                ch.stderr.trim()
-            );
+    #[async_trait]
+    impl Executor for SshExecutor {
+        async fn run(&self, cmd: &str) -> crate::Result<CmdOutput> {
+            match &self.endpoint.options.become_cfg {
+                Some(cfg) => self.exec_with_become(cmd, cfg).await,
+                None => self.exec_unprivileged(cmd).await,
+            }
         }
 
-        // 2. Launch detached background process that atomically writes `rc` on
-        //    completion. Stdin/stdout/stderr are completely detached from SSH.
-        let launch_cmd = format!(
-            "d={q_dir}; \
+        /// Remote detached async execution + periodic polling + automatic SSH
+        /// reconnect, designed for multi-hour tasks (e.g. `samba:backup`,
+        /// 83k-file `samba:policy`, large DB dumps).
+        async fn run_async(
+            &self,
+            cmd: &str,
+            timeout_secs: u64,
+            poll_secs: u64,
+        ) -> crate::Result<CmdOutput> {
+            let tok = unique_token();
+            let job_dir = format!("/tmp/.crater-async-{tok}");
+            let script_path = format!("{job_dir}/run.sh");
+            let q_dir = sh_quote(&job_dir);
+
+            // 1. Create private job directory and upload script verbatim (no shell
+            //    double-escaping issues with quotes/newlines in `cmd`).
+            let mk = self
+                .run(&format!("mkdir -p {q_dir} && chmod 700 {q_dir}"))
+                .await?;
+            if !mk.ok() {
+                anyhow::bail!(
+                    "run_async:创建远端作业目录失败(code {}):{}",
+                    mk.code,
+                    mk.stderr.trim()
+                );
+            }
+            self.write_file(&script_path, cmd.as_bytes()).await?;
+            let ch = self
+                .run(&format!("chmod 700 {}", sh_quote(&script_path)))
+                .await?;
+            if !ch.ok() {
+                let _ = self.run(&format!("rm -rf {q_dir}")).await;
+                anyhow::bail!(
+                    "run_async:设置脚本权限失败(code {}):{}",
+                    ch.code,
+                    ch.stderr.trim()
+                );
+            }
+
+            // 2. Launch detached background process that atomically writes `rc` on
+            //    completion. Stdin/stdout/stderr are completely detached from SSH.
+            let launch_cmd = format!(
+                "d={q_dir}; \
              nohup sh -c 'd=\"$1\"; sh \"$d/run.sh\" >\"$d/stdout\" 2>\"$d/stderr\" </dev/null; \
                rc=$?; printf \"%d\\n\" \"$rc\" >\"$d/rc.tmp\"; mv -f \"$d/rc.tmp\" \"$d/rc\"' \
                _ \"$d\" </dev/null >/dev/null 2>&1 & \
              pid=$!; printf '%d\\n' \"$pid\" >\"$d/pid\"; printf '%d\\n' \"$pid\""
-        );
-        let launch = self.run(&launch_cmd).await?;
-        if !launch.ok() {
-            let _ = self.run(&format!("rm -rf {q_dir}")).await;
-            anyhow::bail!(
-                "run_async:启动远端后台任务失败(code {}):{}",
-                launch.code,
-                launch.stderr.trim()
             );
-        }
-        let pid = launch.stdout.trim().to_string();
-        if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
-            let _ = self.run(&format!("rm -rf {q_dir}")).await;
-            anyhow::bail!("run_async:未能获取有效的远端 PID(输出:`{pid}`)");
-        }
+            let launch = self.run(&launch_cmd).await?;
+            if !launch.ok() {
+                let _ = self.run(&format!("rm -rf {q_dir}")).await;
+                anyhow::bail!(
+                    "run_async:启动远端后台任务失败(code {}):{}",
+                    launch.code,
+                    launch.stderr.trim()
+                );
+            }
+            let pid = launch.stdout.trim().to_string();
+            if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+                let _ = self.run(&format!("rm -rf {q_dir}")).await;
+                anyhow::bail!("run_async:未能获取有效的远端 PID(输出:`{pid}`)");
+            }
 
-        // 3. Poll until `rc` appears, process dies unexpectedly, or timeout fires.
-        let started = Instant::now();
-        let poll_interval = Duration::from_secs(poll_secs.max(1));
-        let poll_cmd = format!(
-            "d={q_dir}; \
+            // 3. Poll until `rc` appears, process dies unexpectedly, or timeout fires.
+            let started = Instant::now();
+            let poll_interval = Duration::from_secs(poll_secs.max(1));
+            let poll_cmd = format!(
+                "d={q_dir}; \
              if [ -f \"$d/rc\" ]; then printf 'DONE:%s\\n' \"$(cat \"$d/rc\")\"; \
              elif kill -0 {pid} 2>/dev/null; then printf 'RUNNING\\n'; \
              elif [ -f \"$d/rc\" ]; then printf 'DONE:%s\\n' \"$(cat \"$d/rc\")\"; \
              else printf 'GONE\\n'; fi"
-        );
+            );
 
-        let exit_code: i32 = loop {
-            let status = self.run_with_reconnect(&poll_cmd, 6).await?;
-            let state = status.stdout.trim();
-            if let Some(rc_str) = state.strip_prefix("DONE:") {
-                break rc_str.trim().parse::<i32>().unwrap_or(-1);
-            }
-            if state == "GONE" {
-                let _ = self.run(&format!("rm -rf {q_dir}")).await;
-                anyhow::bail!("远端异步任务进程(PID {pid})异常退出且未写出退出码");
-            }
-            if timeout_secs > 0 && started.elapsed() >= Duration::from_secs(timeout_secs) {
-                let _ = self
-                    .run_with_reconnect(
-                        &format!(
-                            "kill -TERM {pid} 2>/dev/null || true; sleep 1; \
+            let exit_code: i32 = loop {
+                let status = self.run_with_reconnect(&poll_cmd, 6).await?;
+                let state = status.stdout.trim();
+                if let Some(rc_str) = state.strip_prefix("DONE:") {
+                    break rc_str.trim().parse::<i32>().unwrap_or(-1);
+                }
+                if state == "GONE" {
+                    let _ = self.run(&format!("rm -rf {q_dir}")).await;
+                    anyhow::bail!("远端异步任务进程(PID {pid})异常退出且未写出退出码");
+                }
+                if timeout_secs > 0 && started.elapsed() >= Duration::from_secs(timeout_secs) {
+                    let _ = self
+                        .run_with_reconnect(
+                            &format!(
+                                "kill -TERM {pid} 2>/dev/null || true; sleep 1; \
                              kill -KILL {pid} 2>/dev/null || true; rm -rf {q_dir}"
-                        ),
-                        2,
-                    )
-                    .await;
-                anyhow::bail!("远端异步任务超时({timeout_secs}s,PID {pid} 已终止)");
+                            ),
+                            2,
+                        )
+                        .await;
+                    anyhow::bail!("远端异步任务超时({timeout_secs}s,PID {pid} 已终止)");
+                }
+                tokio::time::sleep(poll_interval).await;
+            };
+
+            // 4. Collect stdout & stderr and clean up remote job dir.
+            let stdout_bytes = self
+                .read_file(&format!("{job_dir}/stdout"))
+                .await
+                .unwrap_or_default();
+            let stderr_bytes = self
+                .read_file(&format!("{job_dir}/stderr"))
+                .await
+                .unwrap_or_default();
+            let _ = self.run_with_reconnect(&format!("rm -rf {q_dir}"), 2).await;
+
+            let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+            let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+            if let Some(pw) = self
+                .endpoint
+                .options
+                .become_cfg
+                .as_ref()
+                .and_then(|b| b.password.as_deref())
+            {
+                stdout = redact_secret(&stdout, pw);
+                stderr = redact_secret(&stderr, pw);
             }
-            tokio::time::sleep(poll_interval).await;
-        };
 
-        // 4. Collect stdout & stderr and clean up remote job dir.
-        let stdout_bytes = self
-            .read_file(&format!("{job_dir}/stdout"))
-            .await
-            .unwrap_or_default();
-        let stderr_bytes = self
-            .read_file(&format!("{job_dir}/stderr"))
-            .await
-            .unwrap_or_default();
-        let _ = self.run_with_reconnect(&format!("rm -rf {q_dir}"), 2).await;
-
-        let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-        let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-        if let Some(pw) = self
-            .endpoint
-            .options
-            .become_cfg
-            .as_ref()
-            .and_then(|b| b.password.as_deref())
-        {
-            stdout = redact_secret(&stdout, pw);
-            stderr = redact_secret(&stderr, pw);
+            Ok(CmdOutput {
+                code: exit_code,
+                stdout,
+                stderr,
+            })
         }
 
-        Ok(CmdOutput {
-            code: exit_code,
-            stdout,
-            stderr,
-        })
-    }
-
-    async fn write_file(&self, path: &str, content: &[u8]) -> crate::Result<()> {
-        self.upload_reader(std::io::Cursor::new(content), path)
-            .await
-    }
-
-    async fn put_file(&self, local: &Path, remote: &str) -> crate::Result<()> {
-        let file = tokio::fs::File::open(local)
-            .await
-            .map_err(|e| anyhow::anyhow!("open local {}: {e}", local.display()))?;
-        self.upload_reader(file, remote).await
-    }
-
-    async fn fetch_file(&self, remote: &str, local: &Path) -> crate::Result<()> {
-        if let Some(parent) = local.parent().filter(|p| !p.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(parent).await?;
+        async fn write_file(&self, path: &str, content: &[u8]) -> crate::Result<()> {
+            self.upload_reader(std::io::Cursor::new(content), path)
+                .await
         }
-        let tmp = local_temp_sibling(local);
 
-        let download_res = async {
+        async fn put_file(&self, local: &Path, remote: &str) -> crate::Result<()> {
+            let file = tokio::fs::File::open(local)
+                .await
+                .map_err(|e| anyhow::anyhow!("open local {}: {e}", local.display()))?;
+            self.upload_reader(file, remote).await
+        }
+
+        async fn fetch_file(&self, remote: &str, local: &Path) -> crate::Result<()> {
+            if let Some(parent) = local.parent().filter(|p| !p.as_os_str().is_empty()) {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let tmp = local_temp_sibling(local);
+
+            let download_res = async {
             let mut out_file = tokio::fs::File::create(&tmp)
                 .await
                 .map_err(|e| anyhow::anyhow!("create local temp {}: {e}", tmp.display()))?;
@@ -1436,258 +1469,264 @@ impl Executor for SshExecutor {
         }
         .await;
 
-        if let Err(e) = download_res {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
+            if let Err(e) = download_res {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e);
+            }
+
+            if let Err(e) = tokio::fs::rename(&tmp, local).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(anyhow::anyhow!(
+                    "fetch_file rename {} -> {}: {e}",
+                    tmp.display(),
+                    local.display()
+                ));
+            }
+            Ok(())
         }
 
-        if let Err(e) = tokio::fs::rename(&tmp, local).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(anyhow::anyhow!(
-                "fetch_file rename {} -> {}: {e}",
-                tmp.display(),
-                local.display()
-            ));
-        }
-        Ok(())
-    }
-
-    async fn read_file(&self, remote: &str) -> crate::Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        match self.open_sftp().await {
-            Ok(sftp) => {
-                let direct = Self::sftp_stream_download(&sftp, remote, &mut buf).await;
-                let _ = sftp.close().await;
-                match direct {
-                    Ok(()) => Ok(buf),
-                    Err(_) if self.endpoint.options.become_cfg.is_some() => {
-                        buf.clear();
-                        self.exec_stream_download(remote, &mut buf).await?;
-                        Ok(buf)
+        async fn read_file(&self, remote: &str) -> crate::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            match self.open_sftp().await {
+                Ok(sftp) => {
+                    let direct = Self::sftp_stream_download(&sftp, remote, &mut buf).await;
+                    let _ = sftp.close().await;
+                    match direct {
+                        Ok(()) => Ok(buf),
+                        Err(_) if self.endpoint.options.become_cfg.is_some() => {
+                            buf.clear();
+                            self.exec_stream_download(remote, &mut buf).await?;
+                            Ok(buf)
+                        }
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
+                }
+                Err(_) => {
+                    self.exec_stream_download(remote, &mut buf).await?;
+                    Ok(buf)
                 }
             }
-            Err(_) => {
-                self.exec_stream_download(remote, &mut buf).await?;
-                Ok(buf)
-            }
+        }
+
+        fn label(&self) -> &str {
+            &self.label
         }
     }
 
-    fn label(&self) -> &str {
-        &self.label
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn gen_key() -> PublicKey {
+            russh::keys::PrivateKey::random(
+                &mut russh::keys::key::safe_rng(),
+                russh::keys::Algorithm::Ed25519,
+            )
+            .expect("ed25519 keygen")
+            .public_key()
+            .clone()
+        }
+
+        /// D-094 TOFU round-trip: unknown host → pinned (file written) → match;
+        /// a DIFFERENT key for the same host:port → refused (KeyChanged).
+        #[test]
+        fn host_key_tofu_pin_then_refuse_changed() {
+            let dir = std::env::temp_dir().join(format!("crater-kh-test-{}", unique_token()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("known_hosts");
+
+            let key = gen_key();
+            assert!(verify_host_key_at("192.0.2.7", 22, &key, &path, false));
+            assert!(path.is_file(), "first use must pin the key");
+            assert!(verify_host_key_at("192.0.2.7", 22, &key, &path, false));
+
+            let other = gen_key();
+            assert!(!verify_host_key_at("192.0.2.7", 22, &other, &path, false));
+            assert!(verify_host_key_at("192.0.2.7", 2222, &other, &path, false));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Strict host-key mode: refuses missing file, refuses unknown hosts without
+        /// mutating the file, accepts pre-verified hosts (including CRLF files),
+        /// and refuses changed keys.
+        #[test]
+        fn strict_host_key_refuses_unknown_and_never_modifies_file() {
+            let dir = std::env::temp_dir().join(format!("crater-kh-strict-{}", unique_token()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("known_hosts");
+
+            let key = gen_key();
+            // Missing file -> refused, validate_before_connect fails.
+            let strict_policy = HostKeyPolicy::Strict { path: path.clone() };
+            assert!(strict_policy.validate_before_connect().is_err());
+            assert!(!verify_host_key_with_policy(
+                "192.0.2.9",
+                22,
+                &key,
+                &strict_policy
+            ));
+            assert!(!path.exists(), "strict mode must never create known_hosts");
+
+            // Pre-populate with a different host (with Windows CRLF line endings).
+            let pinned_other_host = gen_key();
+            russh::keys::known_hosts::learn_known_hosts_path(
+                "192.0.2.10",
+                22,
+                &pinned_other_host,
+                &path,
+            )
+            .unwrap();
+            let crlf = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace('\n', "\r\n");
+            std::fs::write(&path, &crlf).unwrap();
+            let before = std::fs::read(&path).unwrap();
+
+            assert!(strict_policy.validate_before_connect().is_ok());
+            // Pre-verified host succeeds even with CRLF line endings.
+            assert!(verify_host_key_with_policy(
+                "192.0.2.10",
+                22,
+                &pinned_other_host,
+                &strict_policy
+            ));
+            // Unknown host is refused and file is untouched.
+            assert!(!verify_host_key_with_policy(
+                "192.0.2.9",
+                22,
+                &key,
+                &strict_policy
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            // Changed key for known host is refused.
+            assert!(!verify_host_key_with_policy(
+                "192.0.2.10",
+                22,
+                &key,
+                &strict_policy
+            ));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn explicit_strict_cannot_be_weakened_by_env() {
+            std::env::set_var("CRATER_HOST_KEY_CHECKING", "0");
+            let p = PathBuf::from("/tmp/preverified_known_hosts");
+            let policy = HostKeyPolicy::from_env_and_opts(Some(p.clone()), true).unwrap();
+            assert_eq!(policy, HostKeyPolicy::Strict { path: p });
+            std::env::remove_var("CRATER_HOST_KEY_CHECKING");
+        }
+
+        #[test]
+        fn become_and_auth_debug_never_leak_passwords() {
+            let b = BecomeConfig::root(Some("SuperSecretSudo!99".into()));
+            let a = SshAuth::Password("SuperSecretSsh!88".into());
+            let b_dbg = format!("{b:?}");
+            let a_dbg = format!("{a:?}");
+            assert!(!b_dbg.contains("SuperSecretSudo!99"), "{b_dbg}");
+            assert!(!a_dbg.contains("SuperSecretSsh!88"), "{a_dbg}");
+            assert!(b_dbg.contains("<redacted>"));
+            assert!(a_dbg.contains("<redacted>"));
+        }
+
+        #[test]
+        fn wrap_become_uses_non_interactive_or_prompt_marker() {
+            let no_pw = BecomeConfig::root(None);
+            let (cmd1, marker1) = wrap_become_command("id && echo 'hi'", &no_pw);
+            assert!(cmd1.starts_with("sudo -n -u 'root' -- sh -c "), "{cmd1}");
+            assert!(marker1.is_none());
+
+            let with_pw = BecomeConfig {
+                user: "admin".into(),
+                password: Some("s3cr3t".into()),
+            };
+            let (cmd2, marker2) = wrap_become_command("whoami", &with_pw);
+            assert!(
+                cmd2.starts_with("sudo -S -p 'CRATER_SUDO_PROMPT_"),
+                "{cmd2}"
+            );
+            assert!(!cmd2.contains("s3cr3t"), "password must never enter argv");
+            assert!(marker2.is_some());
+        }
+
+        #[test]
+        fn strip_prompt_marker_removes_all_occurrences_cleanly() {
+            let marker = b"CRATER_SUDO_PROMPT_1:";
+            let mut buf = b"CRATER_SUDO_PROMPT_1:real stderr line\nCRATER_SUDO_PROMPT_1:".to_vec();
+            let hits = strip_prompt_marker(&mut buf, marker);
+            assert_eq!(hits, 2);
+            assert_eq!(buf, b"real stderr line\n");
+        }
+
+        #[test]
+        fn strict_known_hosts_accepts_utf8_bom_without_modifying_file() {
+            let dir = std::env::temp_dir().join(format!("crater-kh-bom-{}", unique_token()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("known_hosts");
+
+            let pinned = gen_key();
+            russh::keys::known_hosts::learn_known_hosts_path("192.168.10.225", 22, &pinned, &path)
+                .unwrap();
+            let body = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace('\n', "\r\n");
+            let mut bom_bytes = b"\xEF\xBB\xBF".to_vec();
+            bom_bytes.extend_from_slice(body.as_bytes());
+            std::fs::write(&path, &bom_bytes).unwrap();
+            let before = std::fs::read(&path).unwrap();
+
+            let policy = HostKeyPolicy::Strict { path: path.clone() };
+            assert!(verify_host_key_with_policy(
+                "192.168.10.225",
+                22,
+                &pinned,
+                &policy
+            ));
+            // Wrong key on line 1 must still be refused cleanly.
+            let other = gen_key();
+            assert!(!verify_host_key_with_policy(
+                "192.168.10.225",
+                22,
+                &other,
+                &policy
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn become_promote_cmd_converges_owner_and_group_before_move() {
+            let cmd = build_become_promote_cmd("/tmp/.crater-stage-1", "/root/app dir/run's.sh");
+            let chown_idx = cmd.find("chown \"$(id -u):$(id -g)\"").unwrap();
+            let mv_idx = cmd.find("mv -f").unwrap();
+            assert!(chown_idx < mv_idx, "must chown before mv: {cmd}");
+            assert!(
+                cmd.contains("mkdir -p \"$(dirname '/root/app dir/run'\\''s.sh')\""),
+                "{cmd}"
+            );
+            assert!(cmd.contains("'/tmp/.crater-stage-1'"), "{cmd}");
+        }
     }
 }
 
+#[cfg(feature = "ssh")]
+pub use ssh::{
+    verify_host_key_with_policy, BecomeConfig, HostKeyPolicy, SshAuth, SshExecutor, SshOptions,
+};
+
 #[cfg(test)]
-mod tests {
+mod write_file_tests {
     use super::*;
-
-    fn gen_key() -> PublicKey {
-        russh::keys::PrivateKey::random(
-            &mut russh::keys::key::safe_rng(),
-            russh::keys::Algorithm::Ed25519,
-        )
-        .expect("ed25519 keygen")
-        .public_key()
-        .clone()
-    }
-
-    /// D-094 TOFU round-trip: unknown host → pinned (file written) → match;
-    /// a DIFFERENT key for the same host:port → refused (KeyChanged).
-    #[test]
-    fn host_key_tofu_pin_then_refuse_changed() {
-        let dir = std::env::temp_dir().join(format!("crater-kh-test-{}", unique_token()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("known_hosts");
-
-        let key = gen_key();
-        assert!(verify_host_key_at("192.0.2.7", 22, &key, &path, false));
-        assert!(path.is_file(), "first use must pin the key");
-        assert!(verify_host_key_at("192.0.2.7", 22, &key, &path, false));
-
-        let other = gen_key();
-        assert!(!verify_host_key_at("192.0.2.7", 22, &other, &path, false));
-        assert!(verify_host_key_at("192.0.2.7", 2222, &other, &path, false));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Strict host-key mode: refuses missing file, refuses unknown hosts without
-    /// mutating the file, accepts pre-verified hosts (including CRLF files),
-    /// and refuses changed keys.
-    #[test]
-    fn strict_host_key_refuses_unknown_and_never_modifies_file() {
-        let dir = std::env::temp_dir().join(format!("crater-kh-strict-{}", unique_token()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("known_hosts");
-
-        let key = gen_key();
-        // Missing file -> refused, validate_before_connect fails.
-        let strict_policy = HostKeyPolicy::Strict { path: path.clone() };
-        assert!(strict_policy.validate_before_connect().is_err());
-        assert!(!verify_host_key_with_policy(
-            "192.0.2.9",
-            22,
-            &key,
-            &strict_policy
-        ));
-        assert!(!path.exists(), "strict mode must never create known_hosts");
-
-        // Pre-populate with a different host (with Windows CRLF line endings).
-        let pinned_other_host = gen_key();
-        russh::keys::known_hosts::learn_known_hosts_path(
-            "192.0.2.10",
-            22,
-            &pinned_other_host,
-            &path,
-        )
-        .unwrap();
-        let crlf = std::fs::read_to_string(&path)
-            .unwrap()
-            .replace('\n', "\r\n");
-        std::fs::write(&path, &crlf).unwrap();
-        let before = std::fs::read(&path).unwrap();
-
-        assert!(strict_policy.validate_before_connect().is_ok());
-        // Pre-verified host succeeds even with CRLF line endings.
-        assert!(verify_host_key_with_policy(
-            "192.0.2.10",
-            22,
-            &pinned_other_host,
-            &strict_policy
-        ));
-        // Unknown host is refused and file is untouched.
-        assert!(!verify_host_key_with_policy(
-            "192.0.2.9",
-            22,
-            &key,
-            &strict_policy
-        ));
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        // Changed key for known host is refused.
-        assert!(!verify_host_key_with_policy(
-            "192.0.2.10",
-            22,
-            &key,
-            &strict_policy
-        ));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn explicit_strict_cannot_be_weakened_by_env() {
-        std::env::set_var("CRATER_HOST_KEY_CHECKING", "0");
-        let p = PathBuf::from("/tmp/preverified_known_hosts");
-        let policy = HostKeyPolicy::from_env_and_opts(Some(p.clone()), true).unwrap();
-        assert_eq!(policy, HostKeyPolicy::Strict { path: p });
-        std::env::remove_var("CRATER_HOST_KEY_CHECKING");
-    }
-
-    #[test]
-    fn become_and_auth_debug_never_leak_passwords() {
-        let b = BecomeConfig::root(Some("SuperSecretSudo!99".into()));
-        let a = SshAuth::Password("SuperSecretSsh!88".into());
-        let b_dbg = format!("{b:?}");
-        let a_dbg = format!("{a:?}");
-        assert!(!b_dbg.contains("SuperSecretSudo!99"), "{b_dbg}");
-        assert!(!a_dbg.contains("SuperSecretSsh!88"), "{a_dbg}");
-        assert!(b_dbg.contains("<redacted>"));
-        assert!(a_dbg.contains("<redacted>"));
-    }
-
-    #[test]
-    fn wrap_become_uses_non_interactive_or_prompt_marker() {
-        let no_pw = BecomeConfig::root(None);
-        let (cmd1, marker1) = wrap_become_command("id && echo 'hi'", &no_pw);
-        assert!(cmd1.starts_with("sudo -n -u 'root' -- sh -c "), "{cmd1}");
-        assert!(marker1.is_none());
-
-        let with_pw = BecomeConfig {
-            user: "admin".into(),
-            password: Some("s3cr3t".into()),
-        };
-        let (cmd2, marker2) = wrap_become_command("whoami", &with_pw);
-        assert!(
-            cmd2.starts_with("sudo -S -p 'CRATER_SUDO_PROMPT_"),
-            "{cmd2}"
-        );
-        assert!(!cmd2.contains("s3cr3t"), "password must never enter argv");
-        assert!(marker2.is_some());
-    }
-
-    #[test]
-    fn strip_prompt_marker_removes_all_occurrences_cleanly() {
-        let marker = b"CRATER_SUDO_PROMPT_1:";
-        let mut buf = b"CRATER_SUDO_PROMPT_1:real stderr line\nCRATER_SUDO_PROMPT_1:".to_vec();
-        let hits = strip_prompt_marker(&mut buf, marker);
-        assert_eq!(hits, 2);
-        assert_eq!(buf, b"real stderr line\n");
-    }
+    use std::sync::Mutex;
 
     #[test]
     fn redact_secret_masks_all_occurrences() {
         let out = redact_secret("failed with pw=TopSecret1 and TopSecret1", "TopSecret1");
         assert_eq!(out, "failed with pw=<redacted> and <redacted>");
     }
-
-    #[test]
-    fn strict_known_hosts_accepts_utf8_bom_without_modifying_file() {
-        let dir = std::env::temp_dir().join(format!("crater-kh-bom-{}", unique_token()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("known_hosts");
-
-        let pinned = gen_key();
-        russh::keys::known_hosts::learn_known_hosts_path("192.168.10.225", 22, &pinned, &path)
-            .unwrap();
-        let body = std::fs::read_to_string(&path)
-            .unwrap()
-            .replace('\n', "\r\n");
-        let mut bom_bytes = b"\xEF\xBB\xBF".to_vec();
-        bom_bytes.extend_from_slice(body.as_bytes());
-        std::fs::write(&path, &bom_bytes).unwrap();
-        let before = std::fs::read(&path).unwrap();
-
-        let policy = HostKeyPolicy::Strict { path: path.clone() };
-        assert!(verify_host_key_with_policy(
-            "192.168.10.225",
-            22,
-            &pinned,
-            &policy
-        ));
-        // Wrong key on line 1 must still be refused cleanly.
-        let other = gen_key();
-        assert!(!verify_host_key_with_policy(
-            "192.168.10.225",
-            22,
-            &other,
-            &policy
-        ));
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn become_promote_cmd_converges_owner_and_group_before_move() {
-        let cmd = build_become_promote_cmd("/tmp/.crater-stage-1", "/root/app dir/run's.sh");
-        let chown_idx = cmd.find("chown \"$(id -u):$(id -g)\"").unwrap();
-        let mv_idx = cmd.find("mv -f").unwrap();
-        assert!(chown_idx < mv_idx, "must chown before mv: {cmd}");
-        assert!(
-            cmd.contains("mkdir -p \"$(dirname '/root/app dir/run'\\''s.sh')\""),
-            "{cmd}"
-        );
-        assert!(cmd.contains("'/tmp/.crater-stage-1'"), "{cmd}");
-    }
-}
-
-#[cfg(test)]
-mod write_file_tests {
-    use super::*;
-    use std::sync::Mutex;
 
     /// 记录每条命令的假 Executor —— 用来断言"分块"这件事真的发生了。
     struct Recorder {

@@ -4,7 +4,7 @@
 //!   record, written on the machine itself by `apply`, removed by `delete`. Any
 //!   control machine can read it; survives control-side loss. Agentless: it's just
 //!   a file the executor writes.
-//! - **Control-side DB** ([`TursoStore`], `~/.crater/state.db`) — an aggregate/cache
+//! - **Control-side DB** (`TursoStore`, `~/.crater/state.db`) — an aggregate/cache
 //!   of what THIS control machine has applied + a job-run history, feeding
 //!   `crater task list/history` and the web UI without touching every host.
 //!
@@ -124,10 +124,12 @@ pub trait StateStore {
 }
 
 /// Turso (pure-Rust SQLite) implementation, `~/.crater/state.db`.
+#[cfg(feature = "state-turso")]
 pub struct TursoStore {
     db: turso::Database,
 }
 
+#[cfg(feature = "state-turso")]
 impl TursoStore {
     /// Open (creating if needed) the control-side state DB and ensure schema.
     /// Runs `init()` (a write) — use only from writers / startup, not from the
@@ -146,7 +148,7 @@ impl TursoStore {
     }
 
     async fn open_inner() -> crate::Result<Self> {
-        let dir = crate::store::ImageStore::home();
+        let dir = crate::crater_home();
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("state.db");
         let db = turso::Builder::new_local(path.to_str().unwrap())
@@ -188,6 +190,7 @@ impl TursoStore {
     }
 }
 
+#[cfg(feature = "state-turso")]
 #[async_trait]
 impl StateStore for TursoStore {
     async fn record_apply(&self, host: &str, m: &Marker) -> crate::Result<()> {

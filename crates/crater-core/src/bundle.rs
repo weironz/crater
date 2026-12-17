@@ -204,6 +204,7 @@ impl BundleStage {
     /// [`ImageRef`]; the image becomes a first-class manifest in `index.json`,
     /// so the whole archive is `ctr image import`-able. Pure Rust via oci-client
     /// (rustls), so no Docker/skopeo on the control machine.
+    #[cfg(feature = "oci")]
     pub async fn pull_image(&self, reference: &str) -> crate::Result<ImageRef> {
         use oci_client::manifest as mt;
         use oci_client::Reference;
@@ -574,6 +575,7 @@ impl BundleStage {
 
 /// OCI config 的 `rootfs.diff_ids` 指向 layer 解压后的 tar 字节，而 manifest
 /// descriptor 指向压缩层本身。这里流式求前者，避免为大层再复制一份内存。
+#[cfg(any(feature = "oci", test))]
 fn layer_diff_id(data: &[u8]) -> crate::Result<String> {
     use flate2::read::GzDecoder;
 

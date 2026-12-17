@@ -95,7 +95,7 @@ pub fn fetch_candidates_with(url: &str, github_mirrors: &[String]) -> Vec<String
 }
 
 /// 连不上就别等了。10 秒握不上手的 registry/镜像站,再等也握不上。
-pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: std::time::Duration = crate::DEFAULT_CONNECT_TIMEOUT;
 
 /// **空闲**超时,不是总时长。
 ///
@@ -106,7 +106,7 @@ pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// `read_timeout` 掐的是**卡住**:60 秒一个字节都没来才算。慢但在动的传输
 /// 不受影响。将来有人想"把超时调小一点"时,请先读完这段 —— 换成
 /// `.timeout()` 会让大包在慢网上必失败,而症状是"随机断在中途"。
-pub(crate) const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const READ_TIMEOUT: std::time::Duration = crate::DEFAULT_READ_TIMEOUT;
 
 fn client() -> crate::Result<reqwest::Client> {
     client_with(CONNECT_TIMEOUT, READ_TIMEOUT)

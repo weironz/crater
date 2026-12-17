@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["ssh", "oci", "http", "state-turso"]
+ssh = ["dep:russh", "dep:russh-sftp"]
+oci = ["dep:oci-client", "dep:rustls"]
+http = ["dep:reqwest", "dep:rustls"]
+state-turso = ["dep:turso"]
+
 [dependencies]
 serde.workspace = true
 serde_yaml.workspace = true
@@ -12,17 +19,21 @@ anyhow.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
-russh.workspace = true
-russh-sftp.workspace = true
+russh = { workspace = true, optional = true }
+russh-sftp = { workspace = true, optional = true }
 base64.workspace = true
 minijinja.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 tar.workspace = true
 flate2.workspace = true
 sha2.workspace = true
-oci-client.workspace = true
-rustls.workspace = true
-turso.workspace = true
+oci-client = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+turso = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[[test]]
+name = "ssh_sftp_e2e"
+required-features = ["ssh"]

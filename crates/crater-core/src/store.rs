@@ -67,34 +67,13 @@ fn index_lock() -> &'static std::sync::Mutex<()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-/// Cross-platform user home directory: `HOME` (Unix / Git Bash / explicit
-/// override) → `USERPROFILE` (Windows) → `HOMEDRIVE` + `HOMEPATH`.
-pub fn user_home_dir() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(h));
-    }
-    if let Some(h) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(h));
-    }
-    if let (Some(drive), Some(path)) = (
-        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
-        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
-    ) {
-        let mut p = PathBuf::from(drive);
-        p.push(path);
-        return Some(p);
-    }
-    None
-}
+/// Cross-platform user home directory (re-exported for call-site stability).
+pub use crate::user_home_dir;
 
 impl ImageStore {
     /// `$CRATER_HOME` or `~/.crater` (cross-platform: `HOME` / `USERPROFILE`).
     pub fn home() -> PathBuf {
-        if let Some(h) = std::env::var_os("CRATER_HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(h);
-        }
-        let home = user_home_dir().unwrap_or_else(std::env::temp_dir);
-        home.join(".crater")
+        crate::crater_home()
     }
 
     pub fn open() -> crate::Result<Self> {
@@ -1346,12 +1325,12 @@ fn timeout_hint(chain: &str) -> String {
     if low.contains("connect") {
         format!(
             "\n  连接超时({} 秒内握不上手)—— 这台机器到不了那个 registry:\n  路由不通、端口没开,或者地址写错了。\n{probe}",
-            crate::source::CONNECT_TIMEOUT.as_secs()
+            crate::DEFAULT_CONNECT_TIMEOUT.as_secs()
         )
     } else {
         format!(
             "\n  读超时({} 秒内一个字节都没回来)—— 连上了但对端不回话:\n  防火墙静默丢包、反向代理卡死,或者对端在忙。\n{probe}",
-            crate::source::READ_TIMEOUT.as_secs()
+            crate::DEFAULT_READ_TIMEOUT.as_secs()
         )
     }
 }
@@ -1406,8 +1385,8 @@ pub(crate) fn registry_client() -> crate::Result<oci_client::Client> {
     // 用的是**空闲**超时而不是总时长,理由见 `source::READ_TIMEOUT` 那段:
     // 拉几百 MB 的闭包是正常操作,给总时长设上限等于给包的大小设上限。
     let mut cfg = ClientConfig {
-        connect_timeout: Some(crate::source::CONNECT_TIMEOUT),
-        read_timeout: Some(crate::source::READ_TIMEOUT),
+        connect_timeout: Some(crate::DEFAULT_CONNECT_TIMEOUT),
+        read_timeout: Some(crate::DEFAULT_READ_TIMEOUT),
         ..Default::default()
     };
     if let Ok(list) = std::env::var("CRATER_INSECURE_REGISTRIES") {
