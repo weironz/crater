@@ -52,7 +52,7 @@ try {
 
     # 2. Bump workspace version in Cargo.toml & sync Cargo.lock.
     $cargoTomlPath = Join-Path $Repo "Cargo.toml"
-    $cargoToml = Get-Content -Path $cargoTomlPath -Raw
+    $cargoToml = [System.IO.File]::ReadAllText($cargoTomlPath, (New-Object System.Text.UTF8Encoding($false)))
     if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
         throw "Could not find workspace version in Cargo.toml."
     }
