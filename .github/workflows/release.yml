@@ -1,6 +1,6 @@
 name: release
 
-# 打 tag 即发版;也可手工触发(需给出已存在的 tag)。
+# 手动触发发版(需给出已存在的 tag):自动构建多平台二进制、发布 GitHub Release、构建并推送 Docker Hub / ACR 镜像并部署生产机。
 on:
   workflow_dispatch:
     inputs:

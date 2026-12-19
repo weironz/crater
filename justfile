@@ -97,16 +97,26 @@ build-windows target="x86_64-pc-windows-msvc":
     rm -rf "dist/.pkg-${TARGET}"
     echo "OK -> dist/crater-windows-${ARCH}.exe & dist/crater-${TARGET}.*"
 
-# 本地一键版本发布(改版本 → 零警告测试门禁 → 构建 Windows + Linux musl → 提交打 tag → gh release 发布)
-# 用法: just release v0.3.5
+# 本地一键版本发布(改版本 → 零警告测试门禁 → 构建 Windows + Linux musl → 提交打 tag → gh release 发布 → 构建并推送 Docker Hub + ACR 镜像)
+# 用法: just release v0.3.8
 [windows]
 release version:
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts\release-local.ps1 -Version {{version}}
 
-# 本地版本发布演练(只构建与生成 SHA256SUMS,不提交/不打 tag/不推 GitHub Release)
+# 本地版本发布演练(只构建与生成 SHA256SUMS 及本地验证 Docker 镜像,不提交/不打 tag/不推远端)
 [windows]
 release-dry-run version:
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts\release-local.ps1 -Version {{version}} -DryRun
+
+# 仅基于已构建的 Linux musl 产物构建并推送 Docker Hub + ACR 镜像(手动补推用)
+[windows]
+docker-release version:
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts\docker-push-local.ps1 -Version {{version}}
+
+# 仅构建并本地自检 Docker 镜像(不推送)
+[windows]
+docker-release-dry-run version:
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts\docker-push-local.ps1 -Version {{version}} -DryRun
 
 # 本地一键版本发布(Unix:改版本 → check → 打包 Linux musl → 提交打 tag → gh release 发布)
 [unix]

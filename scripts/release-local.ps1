@@ -11,7 +11,10 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$Version,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$SkipDocker,
+    [string]$DockerHubImage = "",
+    [string]$AcrImage = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -183,6 +186,10 @@ echo "Verified Linux static musl binary: $GOT"
     Get-Content $sumsPath | ForEach-Object { Write-Host "  $_" }
 
     if ($DryRun) {
+        if (-not $SkipDocker) {
+            & (Join-Path $PSScriptRoot "docker-push-local.ps1") -Version $Ver -DryRun -DockerHubImage $DockerHubImage -AcrImage $AcrImage
+            if ($LASTEXITCODE -ne 0) { throw "Local Docker image dry-run failed." }
+        }
         Write-Host "==> DryRun complete. Artifacts staged in $relDir (nothing committed, tagged, or published)." -ForegroundColor Yellow
         return
     }
@@ -225,6 +232,15 @@ echo "Verified Linux static musl binary: $GOT"
 
     Write-Host "==> Release $Tag published successfully!" -ForegroundColor Green
     gh release view $Tag --json url,assets --jq '.url'
+
+    # 9. Build and push Docker Hub + Aliyun ACR image (reuses staged musl archive).
+    if (-not $SkipDocker) {
+        Write-Host "==> Building and pushing Docker Hub + ACR images for $Tag" -ForegroundColor Cyan
+        & (Join-Path $PSScriptRoot "docker-push-local.ps1") -Version $Ver -DockerHubImage $DockerHubImage -AcrImage $AcrImage
+        if ($LASTEXITCODE -ne 0) { throw "Local Docker image build/push failed." }
+    } else {
+        Write-Host "==> Skipped Docker image build/push (-SkipDocker)" -ForegroundColor DarkGray
+    }
 } finally {
     Pop-Location
 }
