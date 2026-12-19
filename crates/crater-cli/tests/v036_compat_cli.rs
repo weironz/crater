@@ -336,7 +336,7 @@ fn ssh_config_flag_resolves_alias_and_refuses_proxyjump_loudly() {
         "expected resolved HostName/Port from ssh_config: {ok_txt}"
     );
 
-    // Unsupported ProxyJump fails clearly with exact boundary guidance.
+    // ProxyJump resolves cleanly and attempts to connect to the bastion host.
     let jump_cfg = run_crater(
         dir.path(),
         &[
@@ -352,5 +352,5 @@ fn ssh_config_flag_resolves_alias_and_refuses_proxyjump_loudly() {
     );
     assert!(!jump_cfg.status.success());
     let jump_txt = combined_output(&jump_cfg);
-    assert!(jump_txt.contains("ProxyJump"), "{jump_txt}");
+    assert!(jump_txt.contains("bastion"), "{jump_txt}");
 }

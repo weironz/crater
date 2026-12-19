@@ -559,9 +559,48 @@ async fn run_on_targets(
             .or_default()
             .insert(host.to_string(), c);
     };
+    let _fleet_lock = if mode == Mode::Apply {
+        let scope_key = format!("apply:{}", bp.name);
+        let safe_name: String = scope_key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let lock_path = crater_core::crater_home()
+            .join("locks")
+            .join(format!("{safe_name}.lock"));
+        Some(crater_core::state::LocalFleetLock::acquire(
+            lock_path,
+            &scope_key,
+            &format!("crater-cli:{}", std::process::id()),
+            3600,
+        )?)
+    } else {
+        None
+    };
+    let mut failed_hosts: Vec<String> = Vec::new();
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let flag = std::sync::Arc::clone(&cancel_flag);
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    }
     let batches = crate::target::batches(&hosts, target.serial.as_deref())?;
     let n_batches = batches.len();
     'outer: for (bi, batch) in batches.iter().enumerate() {
+        if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::out::leave();
+            oops!("收到中断信号(Ctrl-C)—— 停止后续批次");
+            break 'outer;
+        }
         if n_batches > 1 {
             crate::out::leave();
             say!(
@@ -577,6 +616,11 @@ async fn run_on_targets(
         }
         let batch_fail_before = failures;
         for host in batch {
+            if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                crate::out::leave();
+                oops!("收到中断信号(Ctrl-C)—— 跳过剩余主机");
+                break 'outer;
+            }
             let transport = build_transport(host).await?;
             crate::out::enter(&host.name);
             // `@local` 是本机哨兵值,直接渲染出来是 `root@@local:22`,像个 bug。
@@ -840,6 +884,7 @@ async fn run_on_targets(
                     }
                     Err(e) => {
                         failures += 1;
+                        failed_hosts.push(host.name.clone());
                         for item in &plan.items {
                             note(
                                 &mut mx_rows,
@@ -903,19 +948,52 @@ async fn run_on_targets(
                 }));
             }
         }
-        // 这一批出事就停 —— 滚动的意义正在于此:出事时还剩大半个机群是好的。
-        // 继续推下去,等于把一个已知会失败的变更铺满全场。
-        if failures > batch_fail_before && bi + 1 < n_batches {
+        // 这一批出事且超出失败阈值就停 —— 滚动的意义正在于此:出事时还剩大半个机群是好的。
+        if failures > batch_fail_before
+            && crate::target::exceeds_max_fail_percentage(
+                failures,
+                hosts.len(),
+                target.max_fail_percentage,
+            )
+            && bi + 1 < n_batches
+        {
             crate::out::leave();
             oops!(
-                "批次 {}/{} 有 {} 处失败 —— 停止滚动,剩余 {} 批未执行",
+                "批次 {}/{} 有 {} 处失败(累计 {}/{}) —— 停止滚动,剩余 {} 批未执行",
                 bi + 1,
                 n_batches,
                 failures - batch_fail_before,
+                failures,
+                hosts.len(),
                 n_batches - bi - 1
             );
             break 'outer;
         }
+    }
+    if !failed_hosts.is_empty() {
+        if let Some(ref rf) = target.retry_file {
+            if let Err(e) = crate::target::write_retry_file(rf, &failed_hosts) {
+                oops!("写入 retry 文件 {} 失败: {e}", rf.display());
+            } else {
+                say!(
+                    "失败主机清单已写入 {} (重跑: --limit @{})",
+                    rf.display(),
+                    rf.display()
+                );
+            }
+        }
+    }
+    if let Some(ref junit_path) = target.junit_xml {
+        let cases: Vec<crate::events::JUnitCase> = recap
+            .iter()
+            .map(|(name, t)| crate::events::JUnitCase {
+                classname: bp.name.clone(),
+                name: name.clone(),
+                duration_secs: 0.0,
+                failure: (t.failed > 0).then(|| format!("{} failed item(s)", t.failed)),
+            })
+            .collect();
+        crate::events::write_junit_xml(junit_path, &bp.name, &cases)?;
     }
     // 机群汇总。逐台的 `执行:...` 散在几百行中间,五台跑完拼不出全貌 ——
     // 这一段就是 ansible 的 PLAY RECAP 干的事。

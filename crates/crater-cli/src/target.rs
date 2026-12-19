@@ -47,6 +47,18 @@ pub(crate) struct TargetOpts {
     /// 严格校验 SSH 主机公钥:未知主机直接拒绝(不自动 TOFU 写入 known_hosts)
     #[arg(long)]
     pub(crate) strict_host_key: bool,
+    /// 使用 OS SSH Agent 认证(`SSH_AUTH_SOCK` 或 Windows OpenSSH Agent)
+    #[arg(long)]
+    pub(crate) ssh_agent: bool,
+    /// SSH ProxyJump 跳板链(`user@host:port,hop2`)
+    #[arg(long, value_name = "HOPS")]
+    pub(crate) proxy_jump: Option<String>,
+    /// SSH 连接/握手超时秒数
+    #[arg(long, value_name = "SECS")]
+    pub(crate) connect_timeout: Option<u64>,
+    /// 单条远程命令超时秒数
+    #[arg(long, value_name = "SECS")]
+    pub(crate) command_timeout: Option<u64>,
     /// 使用 `sudo` 提权执行远程命令(适用于非 root SSH 账号)
     #[arg(long = "become")]
     pub(crate) become_root: bool,
@@ -93,6 +105,15 @@ pub(crate) struct TargetOpts {
     /// 不给则一次过全部(现有行为)。
     #[arg(long, value_name = "N|N%")]
     pub(crate) serial: Option<String>,
+    /// 最大允许失败主机百分比(0..=100),超出则停止后续批次
+    #[arg(long, value_name = "PCT")]
+    pub(crate) max_fail_percentage: Option<u8>,
+    /// 失败时写入重试主机清单文件(可配合 `--limit @<FILE>` 重跑)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) retry_file: Option<PathBuf>,
+    /// 输出 CI 兼容的 JUnit XML 执行报告
+    #[arg(long, value_name = "FILE")]
+    pub(crate) junit_xml: Option<PathBuf>,
 }
 
 impl fmt::Debug for TargetOpts {
@@ -151,6 +172,18 @@ pub(crate) struct SshConnOpts {
     /// 严格校验 SSH 主机公钥:未知主机直接拒绝(不自动 TOFU 写入 known_hosts)
     #[arg(long)]
     pub(crate) strict_host_key: bool,
+    /// 使用 OS SSH Agent 认证(`SSH_AUTH_SOCK` 或 Windows OpenSSH Agent)
+    #[arg(long)]
+    pub(crate) ssh_agent: bool,
+    /// SSH ProxyJump 跳板链(`user@host:port,hop2`)
+    #[arg(long, value_name = "HOPS")]
+    pub(crate) proxy_jump: Option<String>,
+    /// SSH 连接/握手超时秒数
+    #[arg(long, value_name = "SECS")]
+    pub(crate) connect_timeout: Option<u64>,
+    /// 单条远程命令超时秒数
+    #[arg(long, value_name = "SECS")]
+    pub(crate) command_timeout: Option<u64>,
     /// 使用 `sudo` 提权执行远程命令
     #[arg(long = "become")]
     pub(crate) become_root: bool,
@@ -361,6 +394,26 @@ impl TargetOpts {
                 h.become_password_file = self.become_password_file.clone();
                 h.become_password = None;
             }
+            if self.ssh_agent {
+                h.key = None;
+                h.password = None;
+                h.password_file = None;
+                h.ssh_overrides.use_ssh_agent = true;
+            }
+            if let Some(ref pj) = self.proxy_jump {
+                h.ssh_overrides.proxy_jump = pj
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            if let Some(secs) = self.connect_timeout {
+                h.ssh_overrides.connect_timeout = Some(std::time::Duration::from_secs(secs));
+            }
+            if let Some(secs) = self.command_timeout {
+                h.ssh_overrides.command_timeout = Some(std::time::Duration::from_secs(secs));
+            }
             if let Some(cfg) = &ssh_cfg {
                 if !h.is_local() {
                     apply_ssh_config_to_host(
@@ -532,13 +585,28 @@ fn apply_ssh_config_to_host(
     }
     host.ssh_overrides.keepalive_interval = resolved.server_alive_interval;
     host.ssh_overrides.keepalive_max = resolved.server_alive_count_max;
+    if host.ssh_overrides.connect_timeout.is_none() {
+        host.ssh_overrides.connect_timeout = resolved.connect_timeout;
+    }
+    if host.ssh_overrides.proxy_jump.is_empty() && !resolved.proxy_jump.is_empty() {
+        host.ssh_overrides.proxy_jump = resolved
+            .proxy_jump
+            .iter()
+            .map(|h| match (&h.user, h.port) {
+                (Some(u), Some(p)) => format!("{u}@{}:{p}", h.host),
+                (Some(u), None) => format!("{u}@{}", h.host),
+                (None, Some(p)) => format!("{}:{p}", h.host),
+                (None, None) => h.host.clone(),
+            })
+            .collect();
+    }
     host.ssh_overrides.allow_password_auth = resolved.password_auth;
     host.ssh_overrides.allow_pubkey_auth = resolved.pubkey_auth;
     Ok(())
 }
 
 /// Build an [`SshExecutor`] for a remote host with full SSH options (auth,
-/// strict/TOFU `known_hosts`, safe `become`, `--ssh-config`, and keepalive).
+/// strict/TOFU `known_hosts`, safe `become`, `--ssh-config`, `ProxyJump`, and keepalive).
 pub(crate) async fn connect_ssh_host(host: &crater_core::spec::Host) -> Result<SshExecutor> {
     let auth = if let Some(keypath) = &host.key {
         if host.ssh_overrides.allow_pubkey_auth == Some(false) {
@@ -559,8 +627,13 @@ pub(crate) async fn connect_ssh_host(host: &crater_core::spec::Host) -> Result<S
             );
         }
         crater_core::executor::SshAuth::Password(pw.to_string())
+    } else if host.ssh_overrides.use_ssh_agent {
+        crater_core::executor::SshAuth::Agent
     } else {
-        anyhow::bail!("host {} needs --password or --key", host.name)
+        anyhow::bail!(
+            "host {} needs --password or --key (or --ssh-agent)",
+            host.name
+        )
     };
 
     let host_key =
@@ -587,8 +660,20 @@ pub(crate) async fn connect_ssh_host(host: &crater_core::spec::Host) -> Result<S
     let mut options = crater_core::executor::SshOptions {
         host_key,
         become_cfg,
+        connect_timeout: host.ssh_overrides.connect_timeout,
+        command_timeout: host.ssh_overrides.command_timeout,
         ..crater_core::executor::SshOptions::default()
     };
+    for hop_str in &host.ssh_overrides.proxy_jump {
+        let hop = crater_core::ssh_config::JumpHop::parse(hop_str)?;
+        options.proxy_jump.push(crater_core::executor::SshJump {
+            host: hop.host,
+            port: hop.port.unwrap_or(22),
+            user: hop.user.unwrap_or_else(|| host.user.clone()),
+            auth: auth.clone(),
+            host_key: options.host_key.clone(),
+        });
+    }
     if let Some(ka) = host.ssh_overrides.keepalive_interval {
         options.keepalive_interval = ka;
     }
@@ -619,11 +704,20 @@ pub(crate) fn apply_limit(
     all: &[crater_core::spec::Host],
     limit: Option<&str>,
 ) -> Result<Vec<crater_core::spec::Host>> {
-    let Some(spec) = limit.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(spec_raw) = limit.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(all.to_vec());
     };
+    // Support Ansible-style `@retry_file` syntax for re-running failed hosts.
+    let owned_spec;
+    let spec = if let Some(file_path) = spec_raw.strip_prefix('@') {
+        owned_spec = std::fs::read_to_string(file_path)
+            .with_context(|| format!("读取 --limit 列表文件 {file_path} 失败"))?;
+        owned_spec.as_str()
+    } else {
+        spec_raw
+    };
     let wanted: Vec<&str> = spec
-        .split(',')
+        .split([',', '\n', '\r'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
@@ -667,7 +761,9 @@ pub(crate) fn apply_limit(
 fn resolve_secrets(hosts: &mut [crater_core::spec::Host]) -> Result<()> {
     for h in hosts.iter_mut() {
         if let Some(pw) = h.password.take() {
-            h.password = Some(expand_env(&pw).with_context(|| format!("主机 {}", h.name))?);
+            let resolved = expand_env(&pw).with_context(|| format!("主机 {}", h.name))?;
+            crater_core::secret::global_secrets().register(&resolved);
+            h.password = Some(resolved);
         }
         if let Some(pf) = h.password_file.take() {
             let path = expand_tilde(&pf);
@@ -680,7 +776,9 @@ fn resolve_secrets(hosts: &mut [crater_core::spec::Host]) -> Result<()> {
                 );
             }
             // 末尾换行是 `echo secret > f` 的必然产物,不该被当成口令的一部分。
-            h.password = Some(raw.trim_end_matches(['\n', '\r']).to_string());
+            let resolved = raw.trim_end_matches(['\n', '\r']).to_string();
+            crater_core::secret::global_secrets().register(&resolved);
+            h.password = Some(resolved);
         }
         if let Some(k) = h.key.take() {
             let expanded =
@@ -688,7 +786,9 @@ fn resolve_secrets(hosts: &mut [crater_core::spec::Host]) -> Result<()> {
             h.key = Some(PathBuf::from(expanded));
         }
         if let Some(bpw) = h.become_password.take() {
-            h.become_password = Some(expand_env(&bpw).with_context(|| format!("主机 {}", h.name))?);
+            let resolved = expand_env(&bpw).with_context(|| format!("主机 {}", h.name))?;
+            crater_core::secret::global_secrets().register(&resolved);
+            h.become_password = Some(resolved);
         }
         if let Some(bpf) = h.become_password_file.take() {
             let path = expand_tilde(&bpf);
@@ -700,7 +800,9 @@ fn resolve_secrets(hosts: &mut [crater_core::spec::Host]) -> Result<()> {
                     h.name
                 );
             }
-            h.become_password = Some(raw.trim_end_matches(['\n', '\r']).to_string());
+            let resolved = raw.trim_end_matches(['\n', '\r']).to_string();
+            crater_core::secret::global_secrets().register(&resolved);
+            h.become_password = Some(resolved);
         }
         if let Some(kh) = h.known_hosts.take() {
             let expanded =
@@ -792,7 +894,26 @@ pub(crate) fn target_hosts(
     port: u16,
 ) -> Result<Vec<crater_core::spec::Host>> {
     if let Some(p) = inv {
-        let spec = CraterSpec::from_yaml_file(p)?;
+        let p_str = p.to_string_lossy();
+        let spec = if p_str.starts_with("http://") || p_str.starts_with("https://") {
+            let url = p_str.to_string();
+            let rt = tokio::runtime::Handle::try_current();
+            if rt.is_ok() {
+                std::thread::spawn(move || {
+                    tokio::runtime::Runtime::new()
+                        .unwrap()
+                        .block_on(CraterSpec::from_http_url(&url))
+                })
+                .join()
+                .map_err(|_| anyhow::anyhow!("dynamic HTTP inventory thread panicked"))??
+            } else {
+                tokio::runtime::Runtime::new()?.block_on(CraterSpec::from_http_url(&url))?
+            }
+        } else if is_dynamic_inventory_script(p) {
+            CraterSpec::from_dynamic_script(p)?
+        } else {
+            CraterSpec::from_yaml_file(p)?
+        };
         let mut inv = spec.inventory;
         if inv.hosts.is_empty() {
             anyhow::bail!("inventory {} has no hosts", p.display());
@@ -841,6 +962,54 @@ pub(crate) fn target_hosts(
         // No target → local install on the control machine.
         Ok(vec![crater_core::spec::Host::local()])
     }
+}
+
+fn is_dynamic_inventory_script(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if matches!(ext.as_deref(), Some("yaml" | "yml" | "json")) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            return meta.permissions().mode() & 0o111 != 0;
+        }
+    }
+    matches!(ext.as_deref(), Some("py" | "sh" | "ps1" | "exe"))
+}
+
+#[allow(dead_code)]
+pub(crate) fn exceeds_max_fail_percentage(
+    failed: usize,
+    total: usize,
+    max_pct: Option<u8>,
+) -> bool {
+    let Some(pct) = max_pct else {
+        return failed > 0;
+    };
+    if total == 0 {
+        return false;
+    }
+    (failed * 100) > (total * usize::from(pct.min(100)))
+}
+
+#[allow(dead_code)]
+pub(crate) fn write_retry_file(path: &Path, failed_hosts: &[String]) -> Result<()> {
+    if failed_hosts.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, format!("{}\n", failed_hosts.join("\n")))?;
+    Ok(())
 }
 
 #[cfg(test)]

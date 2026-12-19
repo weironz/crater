@@ -43,9 +43,11 @@ mod named;
 mod out;
 mod pkg;
 mod pkg_params;
+mod plugin_host;
 mod prepare;
 mod repo;
 mod schema_cmd;
+mod sign_cmd;
 mod stack_cmd;
 mod target;
 mod types_cmd;
@@ -59,6 +61,7 @@ mod ui_inventory;
 mod ui_overview;
 mod ui_run;
 mod update;
+mod vault_cmd;
 mod version_req;
 
 use std::path::{Path, PathBuf};
@@ -123,6 +126,8 @@ const COMMAND_GROUPS: &str = "\
     cp           往目标机流式推送文件(基于 SFTP,支持大体积离线包)
     fetch        从目标机流式拉回文件(基于 SFTP,支持大体积备份与校验)
     doctor       按内置离线规则诊断失败日志
+    vault        加密/解密/查看/轮换敏感变量或密钥文件
+    sign         Ed25519 密钥生成与离线闭包分离签名校验
 
   crater 自己
     update       把 crater 换成最新版
@@ -1103,6 +1108,16 @@ enum Cmd {
         #[command(subcommand)]
         what: CreateWhat,
     },
+    /// 加密/解密/查看/轮换敏感变量或密钥文件
+    Vault {
+        #[command(subcommand)]
+        cmd: vault_cmd::VaultCmd,
+    },
+    /// Ed25519 密钥生成与离线闭包分离签名校验
+    Sign {
+        #[command(subcommand)]
+        cmd: sign_cmd::SignCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1687,6 +1702,10 @@ async fn run_main() -> Result<()> {
                 ssh_config,
                 known_hosts,
                 strict_host_key,
+                ssh_agent: false,
+                proxy_jump: None,
+                connect_timeout: None,
+                command_timeout: None,
                 become_root,
                 become_user,
                 become_password,
@@ -1701,6 +1720,8 @@ async fn run_main() -> Result<()> {
             no_log,
             cmd,
         } => run_adhoc(&conn, &cmd.join(" "), async_timeout, poll, no_log).await,
+        Cmd::Vault { cmd } => vault_cmd::run(cmd),
+        Cmd::Sign { cmd } => sign_cmd::run(cmd),
     }
 }
 
@@ -1713,17 +1734,36 @@ async fn run_adhoc(
 ) -> Result<()> {
     let exec = conn.connect().await?;
     let out = match async_timeout {
-        Some(t) if t > 0 => exec.run_async(cmd, t, poll_secs).await?,
-        _ => exec.run(cmd).await?,
-    };
-    if no_log {
-        println!("(output redacted: --no-log)");
-    } else {
-        print!("{}", out.stdout);
-        if !out.stderr.trim().is_empty() {
-            eprintln!("--- stderr ---\n{}", out.stderr);
+        Some(t) if t > 0 => {
+            let o = exec.run_async(cmd, t, poll_secs).await?;
+            if no_log {
+                println!("(output redacted: --no-log)");
+            } else {
+                let secrets = crater_core::secret::global_secrets();
+                print!("{}", secrets.redact(&o.stdout));
+                if !o.stderr.trim().is_empty() {
+                    eprintln!("--- stderr ---\n{}", secrets.redact(&o.stderr));
+                }
+            }
+            o
         }
-    }
+        _ if no_log => {
+            let o = exec.run(cmd).await?;
+            println!("(output redacted: --no-log)");
+            o
+        }
+        _ => {
+            let secrets = crater_core::secret::global_secrets();
+            exec.run_streaming(cmd, &mut |stream, line| {
+                let masked = secrets.redact(line);
+                match stream {
+                    crater_core::executor::OutputStream::Stdout => println!("{masked}"),
+                    crater_core::executor::OutputStream::Stderr => eprintln!("[stderr] {masked}"),
+                }
+            })
+            .await?
+        }
+    };
     println!("--- exit {} ---", out.code);
     std::process::exit(if out.ok() { 0 } else { out.code });
 }
