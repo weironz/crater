@@ -164,6 +164,17 @@ fn block_markers(marker: &str) -> (String, String) {
     (format!("# BEGIN {marker}"), format!("# END {marker}"))
 }
 
+/// Command that prints a text file (exit ≠ 0 when missing): POSIX `cat`, or a
+/// shell-neutral encoded PowerShell read on Windows targets (works whether the
+/// remote OpenSSH default shell is `cmd.exe` or PowerShell).
+fn read_file_cmd(ctx: &dyn Ctx, path: &str) -> String {
+    if ctx.is_windows() {
+        crate::os_shell::ps_exec(&crate::os_shell::ps_read_file(path))
+    } else {
+        format!("cat {}", sh(path))
+    }
+}
+
 fn extract_block(content: &str, begin: &str, end: &str) -> Option<String> {
     let mut inside = false;
     let mut lines = Vec::new();
@@ -192,7 +203,7 @@ impl ResourceType for BlockInFile {
         let path = arg_str(args, "path")?;
         let marker = arg_str_opt(args, "marker").unwrap_or("CRATER MANAGED BLOCK");
         let (begin, end) = block_markers(marker);
-        let (code, out) = ctx.probe(&format!("cat {}", sh(path)))?;
+        let (code, out) = ctx.probe(&read_file_cmd(ctx, path))?;
         if code != 0 {
             return Ok(Observed::absent());
         }
@@ -242,7 +253,7 @@ impl ResourceType for BlockInFile {
         let (begin, end) = block_markers(marker);
         let want_present = arg_str_opt(args, "state").unwrap_or("present") == "present";
 
-        let existing = match ctx.probe(&format!("cat {}", sh(path)))? {
+        let existing = match ctx.probe(&read_file_cmd(ctx, path))? {
             (0, s) => s,
             _ if want_present && arg_bool(args, "create").unwrap_or(false) => String::new(),
             _ if !want_present => return Ok(Outcome::Ok),
@@ -283,6 +294,10 @@ impl ResourceType for BlockInFile {
         } else if !next.is_empty() {
             next.push('\n');
         }
+        if ctx.is_windows() {
+            // Windows text files (notably `hosts`) are CRLF.
+            next = next.replace('\n', "\r\n");
+        }
         ctx.write_file(path, &next)?;
         Ok(Outcome::Changed)
     }
@@ -303,6 +318,17 @@ impl ResourceType for BlockInFile {
 
 pub struct HostsEntry;
 
+const POSIX_HOSTS_PATH: &str = "/etc/hosts";
+const WINDOWS_HOSTS_PATH: &str = "C:\\Windows\\System32\\drivers\\etc\\hosts";
+
+fn hosts_path(ctx: &dyn Ctx) -> &'static str {
+    if ctx.is_windows() {
+        WINDOWS_HOSTS_PATH
+    } else {
+        POSIX_HOSTS_PATH
+    }
+}
+
 fn hosts_line(args: &ResolvedArgs) -> Result<String> {
     let ip = arg_str(args, "ip")?;
     let hostnames = arg_list(args, "hostnames")?;
@@ -320,7 +346,7 @@ impl ResourceType for HostsEntry {
     fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
         let marker = format!("crater:hosts:{}", arg_str(args, "ip")?);
         let mut a = ResolvedArgs::new();
-        a.insert("path".into(), crate::eval::Yaml::from("/etc/hosts"));
+        a.insert("path".into(), crate::eval::Yaml::from(hosts_path(ctx)));
         a.insert("marker".into(), crate::eval::Yaml::from(marker));
         BlockInFile.observe(ctx, &a)
     }
@@ -348,7 +374,7 @@ impl ResourceType for HostsEntry {
     fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, change: &Change) -> Result<Outcome> {
         let marker = format!("crater:hosts:{}", arg_str(args, "ip")?);
         let mut a = ResolvedArgs::new();
-        a.insert("path".into(), crate::eval::Yaml::from("/etc/hosts"));
+        a.insert("path".into(), crate::eval::Yaml::from(hosts_path(ctx)));
         a.insert("marker".into(), crate::eval::Yaml::from(marker));
         a.insert("create".into(), crate::eval::Yaml::from(true));
         if let Some(st) = arg_str_opt(args, "state") {
@@ -363,7 +389,7 @@ impl ResourceType for HostsEntry {
     fn destroy(&self, ctx: &dyn Ctx, args: &ResolvedArgs, obs: &Observed) -> Result<Outcome> {
         let marker = format!("crater:hosts:{}", arg_str(args, "ip")?);
         let mut a = ResolvedArgs::new();
-        a.insert("path".into(), crate::eval::Yaml::from("/etc/hosts"));
+        a.insert("path".into(), crate::eval::Yaml::from(hosts_path(ctx)));
         a.insert("marker".into(), crate::eval::Yaml::from(marker));
         BlockInFile.destroy(ctx, &a, obs)
     }
@@ -622,7 +648,12 @@ impl ResourceType for SyncDir {
 
     fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
         let dest = arg_str(args, "dest")?;
-        let (code, _) = ctx.probe(&format!("test -d {}", sh(dest)))?;
+        let probe_cmd = if ctx.is_windows() {
+            crate::os_shell::ps_exec(&crate::os_shell::ps_dir_exists(dest))
+        } else {
+            format!("test -d {}", sh(dest))
+        };
+        let (code, _) = ctx.probe(&probe_cmd)?;
         if code == 0 {
             Ok(Observed::present([("dest", dest.to_string())]))
         } else {
@@ -643,6 +674,13 @@ impl ResourceType for SyncDir {
         let src = arg_str(args, "src")?;
         let dest = arg_str(args, "dest")?;
         let delete = arg_bool(args, "delete").unwrap_or(false);
+        if ctx.is_windows() {
+            run_ok(
+                ctx,
+                &crate::os_shell::ps_exec(&crate::os_shell::ps_sync_dir_apply(src, dest, delete)),
+            )?;
+            return Ok(Outcome::Changed);
+        }
         let del_flag = if delete { " --delete" } else { "" };
         let cmd = format!(
             "mkdir -p {d} && if command -v rsync >/dev/null 2>&1; then rsync -a{del_flag} {s}/ {d}/; else cp -a {s}/. {d}/; fi",
@@ -657,7 +695,15 @@ impl ResourceType for SyncDir {
         if !obs.present {
             return Ok(Outcome::Ok);
         }
-        run_ok(ctx, &format!("rm -rf {}", sh(arg_str(args, "dest")?)))?;
+        let dest = arg_str(args, "dest")?;
+        if ctx.is_windows() {
+            run_ok(
+                ctx,
+                &crate::os_shell::ps_exec(&crate::os_shell::ps_remove_tree(dest)),
+            )?;
+            return Ok(Outcome::Changed);
+        }
+        run_ok(ctx, &format!("rm -rf {}", sh(dest)))?;
         Ok(Outcome::Changed)
     }
 }
@@ -716,6 +762,154 @@ mod tests {
         BlockInFile.destroy(&ctx, &a, &obs).unwrap();
         let written = ctx.written_file("/etc/app.conf").unwrap();
         assert_eq!(written, "alpha=1\nbeta=2\n");
+    }
+
+    fn decoded_calls(ctx: &FakeCtx) -> Vec<String> {
+        ctx.calls()
+            .iter()
+            .map(|c| crate::os_shell::decode_ps_exec(c.text()).unwrap_or_else(|| c.text().into()))
+            .collect()
+    }
+
+    #[test]
+    fn windows_blockinfile_reads_with_powershell_and_writes_crlf() {
+        let existing = "alpha=1\r\n# BEGIN MY_BLOCK\r\nk=old\r\n# END MY_BLOCK\r\nbeta=2\r\n";
+        let ctx = FakeCtx::new().windows().on("-EncodedCommand", 0, existing);
+        let path = "C:\\app\\app.conf";
+        let a = args(&[
+            ("path", Yaml::from(path)),
+            ("marker", Yaml::from("MY_BLOCK")),
+            ("block", Yaml::from("k=new")),
+        ]);
+        let obs = BlockInFile.observe(&ctx, &a).unwrap();
+        assert_eq!(obs.get("block"), Some("k=old"), "CRLF 必须被剥掉");
+        let diff = BlockInFile.diff(&DiffInput {
+            args: &a,
+            observed: &obs,
+            upstream_changed: false,
+        });
+        assert!(matches!(diff, Change::Update(_)), "{diff:?}");
+        BlockInFile.apply(&ctx, &a, &diff).unwrap();
+        assert_eq!(
+            ctx.written_file(path).unwrap(),
+            "alpha=1\r\nbeta=2\r\n# BEGIN MY_BLOCK\r\nk=new\r\n# END MY_BLOCK\r\n"
+        );
+        let calls = decoded_calls(&ctx);
+        assert!(calls[0].contains("Test-Path -LiteralPath 'C:\\app\\app.conf'"));
+        assert!(calls.iter().all(|c| !c.contains("cat ")), "{calls:?}");
+        assert!(ctx
+            .calls()
+            .iter()
+            .filter(|c| !matches!(c, crate::ctx::Call::Write(_)))
+            .all(|c| c.text().starts_with("powershell -NoProfile")));
+    }
+
+    #[test]
+    fn windows_blockinfile_missing_file_needs_create() {
+        let ctx = FakeCtx::new().windows(); // 未注册 → exit 1
+        let a = args(&[
+            ("path", Yaml::from("C:\\nope.conf")),
+            ("block", Yaml::from("x=1")),
+        ]);
+        let obs = BlockInFile.observe(&ctx, &a).unwrap();
+        assert!(!obs.present);
+        assert!(BlockInFile.apply(&ctx, &a, &Change::Ok).is_err());
+        let mut c = a.clone();
+        c.insert("create".into(), Yaml::from(true));
+        BlockInFile.apply(&ctx, &c, &Change::Ok).unwrap();
+        assert!(ctx
+            .written_file("C:\\nope.conf")
+            .unwrap()
+            .contains("x=1\r\n"));
+    }
+
+    #[test]
+    fn windows_hosts_entry_targets_drivers_etc_hosts() {
+        const HOSTS: &str = "C:\\Windows\\System32\\drivers\\etc\\hosts";
+        let existing = "127.0.0.1 localhost\r\n";
+        let ctx = FakeCtx::new().windows().on("-EncodedCommand", 0, existing);
+        let a = args(&[
+            ("ip", Yaml::from("10.0.0.5")),
+            (
+                "hostnames",
+                Yaml::Sequence(vec![Yaml::from("db"), Yaml::from("db.local")]),
+            ),
+        ]);
+        let obs = HostsEntry.observe(&ctx, &a).unwrap();
+        assert_eq!(obs.get("block_present"), Some("false"));
+        assert!(decoded_calls(&ctx)[0].contains(HOSTS));
+        HostsEntry.apply(&ctx, &a, &Change::Ok).unwrap();
+        assert_eq!(
+            ctx.written_file(HOSTS).unwrap(),
+            "127.0.0.1 localhost\r\n# BEGIN crater:hosts:10.0.0.5\r\n10.0.0.5 db db.local\r\n# END crater:hosts:10.0.0.5\r\n"
+        );
+        assert!(ctx.written_file("/etc/hosts").is_none());
+    }
+
+    #[test]
+    fn windows_hosts_entry_destroy_removes_only_the_managed_block() {
+        const HOSTS: &str = "C:\\Windows\\System32\\drivers\\etc\\hosts";
+        let existing = "127.0.0.1 localhost\r\n# BEGIN crater:hosts:10.0.0.5\r\n10.0.0.5 db\r\n# END crater:hosts:10.0.0.5\r\n";
+        let ctx = FakeCtx::new().windows().on("-EncodedCommand", 0, existing);
+        let a = args(&[("ip", Yaml::from("10.0.0.5"))]);
+        let obs = HostsEntry.observe(&ctx, &a).unwrap();
+        assert_eq!(obs.get("block_present"), Some("true"));
+        HostsEntry.destroy(&ctx, &a, &obs).unwrap();
+        assert_eq!(ctx.written_file(HOSTS).unwrap(), "127.0.0.1 localhost\r\n");
+    }
+
+    #[test]
+    fn windows_sync_dir_observe_apply_destroy_use_robocopy_via_encoded_powershell() {
+        let ctx = FakeCtx::new().windows().on("-EncodedCommand", 0, "");
+        let a = args(&[
+            ("src", Yaml::from("C:\\stage\\app\\")),
+            ("dest", Yaml::from("C:\\srv\\app")),
+            ("delete", Yaml::from(true)),
+        ]);
+        let obs = SyncDir.observe(&ctx, &a).unwrap();
+        assert!(obs.present);
+        assert_eq!(
+            SyncDir
+                .apply(&ctx, &a, &Change::Create(vec![FieldDiff::set("dest", "x")]))
+                .unwrap(),
+            Outcome::Changed
+        );
+        assert_eq!(SyncDir.destroy(&ctx, &a, &obs).unwrap(), Outcome::Changed);
+        let calls = decoded_calls(&ctx);
+        assert!(calls[0].contains("Test-Path -LiteralPath 'C:\\srv\\app' -PathType Container"));
+        assert!(
+            calls[1].contains("robocopy 'C:\\stage\\app' 'C:\\srv\\app' /E"),
+            "{}",
+            calls[1]
+        );
+        assert!(calls[1].contains("/PURGE"));
+        assert!(calls[2].contains("Remove-Item -LiteralPath 'C:\\srv\\app' -Recurse -Force"));
+        for c in ctx.calls() {
+            assert!(c
+                .text()
+                .starts_with("powershell -NoProfile -NonInteractive"));
+            assert!(!c.text().contains("mkdir") && !c.text().contains("rm -rf"));
+        }
+    }
+
+    #[test]
+    fn posix_extras_commands_are_unchanged() {
+        let ctx = FakeCtx::new()
+            .on("test -d", 0, "")
+            .on("mkdir -p", 0, "")
+            .on("cat ", 0, "");
+        let a = args(&[("dest", Yaml::from("/srv/app")), ("src", Yaml::from("/s"))]);
+        SyncDir.observe(&ctx, &a).unwrap();
+        SyncDir.apply(&ctx, &a, &Change::Ok).unwrap();
+        let calls = ctx.calls();
+        assert_eq!(calls[0].text(), "test -d '/srv/app'");
+        assert!(calls[1]
+            .text()
+            .starts_with("mkdir -p '/srv/app' && if command -v rsync"));
+        let hosts = args(&[("ip", Yaml::from("1.1.1.1"))]);
+        ctx.reset_log();
+        HostsEntry.observe(&ctx, &hosts).unwrap();
+        assert_eq!(ctx.calls()[0].text(), "cat '/etc/hosts'");
     }
 
     #[test]

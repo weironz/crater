@@ -270,6 +270,38 @@ mod tests {
     }
 
     #[test]
+    fn gather_all_falls_back_to_cmd_exe_safe_windows_probe() {
+        // POSIX batch fails on a Windows host (cmd.exe / PowerShell have no printf);
+        // the second round trip is the shell-neutral `powershell -Command "..."` probe.
+        let out = format!(
+            "{BATCH_PREFIX}arch=AMD64\r\n\
+             {BATCH_PREFIX}hostname=WIN-1\r\n\
+             {BATCH_PREFIX}family=windows\r\n\
+             {BATCH_PREFIX}distro=windows\r\n\
+             {BATCH_PREFIX}init=service\r\n\
+             {BATCH_PREFIX}kernel=10.0.20348.0\r\n\
+             {BATCH_PREFIX}version=10.0\r\n"
+        );
+        let ctx = FakeCtx::new().on("powershell -NoProfile -NonInteractive", 0, &out);
+        let got = Facts::new(&ctx).gather_all().unwrap();
+        let calls = ctx.calls();
+        assert_eq!(
+            calls.len(),
+            2,
+            "POSIX 失败后只再多一次 Windows 往返: {calls:?}"
+        );
+        assert!(calls[0].text().contains("printf"));
+        assert!(calls[1]
+            .text()
+            .starts_with("powershell -NoProfile -NonInteractive"));
+        assert_eq!(got.get("arch"), Some(&Yaml::from("amd64")));
+        assert_eq!(got.get("family"), Some(&Yaml::from("windows")));
+        assert_eq!(got.get("hostname"), Some(&Yaml::from("WIN-1")));
+        assert_eq!(got.get("version"), Some(&Yaml::from("10.0")));
+        assert!(ctx.writes().is_empty());
+    }
+
+    #[test]
     fn gather_all_uses_single_batched_probe_when_supported() {
         let out = format!(
             "{BATCH_PREFIX}arch=aarch64\n\
