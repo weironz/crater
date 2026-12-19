@@ -190,4 +190,22 @@ esac
     );
     assert!(apply_out.status.success(), "{}", combined(&apply_out));
     assert!(combined(&apply_out).contains("changed"));
+
+    // `destroy` must discover plugins too, otherwise lint rejects the plugin type
+    // (`未知资源类型`) before anything runs. Check both the dry-run and `--yes`.
+    for extra in [&[][..], &["--yes"][..]] {
+        let mut argv = vec!["destroy", "-f", bp.to_str().unwrap()];
+        argv.extend_from_slice(extra);
+        let out = run_crater(
+            dir.path(),
+            &argv,
+            &[("CRATER_PLUGIN_DIR", plugin_dir.to_str().unwrap())],
+        );
+        let txt = combined(&out);
+        assert!(out.status.success(), "destroy {extra:?} failed: {txt}");
+        assert!(
+            !txt.contains("未知资源类型"),
+            "destroy {extra:?} did not discover the plugin: {txt}"
+        );
+    }
 }

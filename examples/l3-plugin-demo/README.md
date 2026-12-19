@@ -44,6 +44,7 @@ EOF
 crater plan  -f demo.blueprint.yaml   # shows the file will be created
 crater apply -f demo.blueprint.yaml   # creates it
 crater plan  -f demo.blueprint.yaml   # no changes
+crater destroy -f demo.blueprint.yaml --yes   # removes it (omit --yes to preview)
 ```
 
 You can also drive the plugin directly:
@@ -54,9 +55,9 @@ echo '{"op":"describe"}' | ./crater-plugin-demo
 
 ## Notes
 
-- Requires a `crater` build that includes L3 plugin support (v0.3.8 or later).
+- Requires a `crater` build with L3 plugin support (v0.3.8 or later). `crater destroy`
+  and `crater procedure` only discover plugins in builds newer than v0.3.8.
 - The script has a `#!/usr/bin/env python3` shebang, so it runs on Linux/macOS/WSL.
   On Windows, wrap it in a `.cmd`/`.exe` named `crater-plugin-*`; `crater` spawns
   the file directly and does not interpret shebangs.
 - The plugin runs on the control host, not on SSH targets.
-- Known limitation in current `main` (checked against a v0.3.8 build): plugins are discovered by `plan` / `apply`, but `crater destroy -f` does not run plugin discovery, so a blueprint using a plugin type fails lint there (`未知资源类型`).

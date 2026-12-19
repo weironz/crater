@@ -177,6 +177,7 @@ pub(crate) async fn destroy_lensed(
     lens: &Lens,
 ) -> Result<()> {
     let store = FileStore::default_location();
+    discover_plugins(path);
     let bp = load(path)?;
     let mut overrides = lens.params.clone();
     overrides.extend(parse_sets(sets)?);
@@ -491,7 +492,7 @@ async fn run_on_targets(
     lens: &Lens,
 ) -> Result<()> {
     let converge = mode == Mode::Apply;
-    let _ = crate::plugin_host::discover_and_register(&[base_dir(path).join("plugins")]);
+    discover_plugins(path);
     let store = FileStore::default_location();
     let bp = load(path)?;
     // 栈参数在前、CLI `--set` 在后 —— 后者赢。运行期的优先级层数因此没变,
@@ -1677,6 +1678,7 @@ pub async fn run_procedure(
     target: &TargetOpts,
     sets: &[String],
 ) -> Result<()> {
+    discover_plugins(path);
     let bp = load(path)?;
     if !bp.procedures.contains_key(proc_name) {
         let known: Vec<&str> = bp.procedures.keys().map(String::as_str).collect();
@@ -1764,6 +1766,12 @@ fn fmt_epoch(secs: u64) -> String {
         3600..=86399 => format!("{} 小时前", ago / 3600),
         _ => format!("{} 天前", ago / 86400),
     }
+}
+
+/// 注册 L3 外部插件(蓝图同级 `plugins/`、`$CRATER_PLUGIN_DIR`、`$CRATER_HOME/plugins`)。
+/// 必须在 [`load`] 之前调用:`load` 会 lint,而未注册的插件类型会被判成「未知资源类型」。
+fn discover_plugins(path: &Path) {
+    let _ = crate::plugin_host::discover_and_register(&[base_dir(path).join("plugins")]);
 }
 
 /// 本地物料相对哪个目录解析 —— blueprint 文件自己的目录。
