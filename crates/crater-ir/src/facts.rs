@@ -111,6 +111,38 @@ pub struct Facts<'a> {
     cache: RefCell<BTreeMap<String, Yaml>>,
 }
 
+const BATCH_PREFIX: &str = "__CRATER_FACT__:";
+
+/// Build a single read-only shell probe that collects every whitelisted fact
+/// in one SSH round-trip instead of N sequential channel execs.
+pub fn batched_probe_script() -> String {
+    let mut s = String::new();
+    for spec in FACTS {
+        s.push_str(&format!(
+            "printf '{BATCH_PREFIX}%s=%s\\n' '{}' \"$( ({}) 2>/dev/null | tr '\\r\\n' '  ' )\"; ",
+            spec.name, spec.cmd
+        ));
+    }
+    s
+}
+
+fn parse_batched_facts(output: &str) -> Option<BTreeMap<String, String>> {
+    let mut found = BTreeMap::new();
+    for line in output.lines() {
+        let Some(rest) = line.strip_prefix(BATCH_PREFIX) else {
+            continue;
+        };
+        if let Some((name, val)) = rest.split_once('=') {
+            found.insert(name.trim().to_string(), val.to_string());
+        }
+    }
+    if found.is_empty() {
+        None
+    } else {
+        Some(found)
+    }
+}
+
 impl<'a> Facts<'a> {
     pub fn new(ctx: &'a dyn Ctx) -> Self {
         Facts {
@@ -124,8 +156,22 @@ impl<'a> Facts<'a> {
         FACTS.iter().map(|f| f.name).collect()
     }
 
-    /// 一次性把白名单探全 —— plan 之前调一次,之后 CEL 求值零往返。
+    /// 一次性把白名单探全 —— plan 之前优先用单次批量探针（一次 SSH 往返），
+    /// 若目标返回非批量格式（如旧 mock 或非 POSIX shell），自动回退到逐项探测。
     pub fn gather_all(&self) -> anyhow::Result<BTreeMap<String, Yaml>> {
+        if self.cache.borrow().is_empty() {
+            if let Ok((0, out)) = self.ctx.probe(&batched_probe_script()) {
+                if let Some(parsed) = parse_batched_facts(&out) {
+                    let mut cache = self.cache.borrow_mut();
+                    for spec in FACTS {
+                        let raw = parsed.get(spec.name).map(String::as_str).unwrap_or("");
+                        let value = (spec.normalize)(raw);
+                        cache.insert(spec.name.to_string(), Yaml::String(value));
+                    }
+                    return Ok(cache.clone());
+                }
+            }
+        }
         for spec in FACTS {
             self.get(spec.name)?;
         }
@@ -216,5 +262,21 @@ mod tests {
             ["amd64", "arm64", "arm"].contains(&arch.as_str().unwrap()),
             "本机架构探测异常:{arch:?}"
         );
+    }
+
+    #[test]
+    fn gather_all_uses_single_batched_probe_when_supported() {
+        let out = format!(
+            "{BATCH_PREFIX}arch=aarch64\n\
+             {BATCH_PREFIX}family=debian\n\
+             {BATCH_PREFIX}hostname=node-1\n"
+        );
+        let ctx = FakeCtx::new().on(BATCH_PREFIX, 0, &out);
+        let got = Facts::new(&ctx).gather_all().unwrap();
+        assert_eq!(ctx.calls().len(), 1, "批量探测应只有一次往返");
+        assert_eq!(got.get("arch"), Some(&Yaml::from("arm64")));
+        assert_eq!(got.get("family"), Some(&Yaml::from("debian")));
+        assert_eq!(got.get("hostname"), Some(&Yaml::from("node-1")));
+        assert_eq!(got.get("distro"), Some(&Yaml::from("")));
     }
 }

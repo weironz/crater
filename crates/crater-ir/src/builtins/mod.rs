@@ -5,6 +5,7 @@
 //! (Rust / blueprint types / WASM / 协议桥)履行同一个 trait。
 
 pub mod copy;
+pub mod extras;
 pub mod fetch;
 pub mod file;
 pub mod host;
@@ -43,6 +44,12 @@ pub fn get(name: &str) -> Option<&'static dyn ResourceType> {
         // 主机层设施
         "mount" => Some(&runtime::Mount),
         "cron" => Some(&runtime::Cron),
+        "symlink" => Some(&extras::Symlink),
+        "blockinfile" => Some(&extras::BlockInFile),
+        "hosts_entry" => Some(&extras::HostsEntry),
+        "repo" => Some(&extras::Repo),
+        "firewall" => Some(&extras::Firewall),
+        "sync_dir" => Some(&extras::SyncDir),
         // 过程性原语
         "shell" => Some(&pkg::Shell),
         "wait" => Some(&pkg::Wait),

@@ -19,6 +19,7 @@ pub mod loc;
 pub mod materials;
 pub mod parse;
 pub mod plan;
+pub mod plugin;
 pub mod procedure;
 pub mod schema;
 pub mod selector;

@@ -466,6 +466,50 @@ pub static BUILTINS: &[BuiltinType] = &[
     t!("service_active", Probe, "systemd 服务正在运行", [
         f!("name", Str, req, "服务名"),
     ], free: "name"),
+    // ---------------- 扩展系统原语 ----------------
+    t!("symlink", Resource, "POSIX 符号链接期望态", [
+        f!("path", Path, req, "符号链接路径"),
+        f!("target", Path, opt, "链接指向的目标路径（state: present 时必填）"),
+        f!("state", enum ["present", "absent"], Optional, "默认 present"),
+        f!("force", Bool, opt, "目标已存在时强制替换，默认 true"),
+    ], see: ["file"]),
+    t!("blockinfile", Resource, "基于 BEGIN/END 标记管理的多行配置块", [
+        f!("path", Path, req, "目标配置文件路径"),
+        f!("marker", Str, opt, "标记名，默认 CRATER MANAGED BLOCK"),
+        f!("block", Str, opt, "配置块正文"),
+        f!("state", enum ["present", "absent"], Optional, "默认 present"),
+        f!("create", Bool, opt, "文件不存在时自动创建，默认 false"),
+    ], see: ["lineinfile", "template"]),
+    t!("hosts_entry", Resource, "受管的 /etc/hosts 条目", [
+        f!("ip", Str, req, "IP 地址"),
+        f!("hostnames", List, req, "映射的主机名列表"),
+        f!("state", enum ["present", "absent"], Optional, "默认 present"),
+    ], see: ["blockinfile"]),
+    t!("repo", Resource, "apt / yum 软件源及可选 GPG 密钥", [
+        f!("name", Str, req, "源文件名标识"),
+        f!("content", Str, opt, "源文件内容（state: present 时必填）"),
+        f!("kind", enum ["auto", "apt", "yum"], Optional, "包管理器类型，默认 auto"),
+        f!("gpg_key", Str, opt, "可选 GPG 公钥 URL"),
+        f!("state", enum ["present", "absent"], Optional, "默认 present"),
+    ], see: ["package"]),
+    t!(
+        "firewall",
+        Resource,
+        "防火墙端口规则（ufw / firewalld）",
+        [
+            f!("port", Int, req, "端口号"),
+            f!("proto", enum ["tcp", "udp"], Optional, "协议，默认 tcp"),
+            f!("action", enum ["allow", "deny"], Optional, "动作，默认 allow"),
+            f!("source", Str, opt, "源网段 CIDR（ufw）"),
+            f!("backend", enum ["auto", "ufw", "firewalld"], Optional, "后端，默认 auto"),
+            f!("state", enum ["present", "absent"], Optional, "默认 present"),
+        ]
+    ),
+    t!("sync_dir", Resource, "目录递归同步（优先 rsync，回退 cp -a）", [
+        f!("src", Path, req, "源目录"),
+        f!("dest", Path, req, "目标目录"),
+        f!("delete", Bool, opt, "rsync 时删除目标多余文件，默认 false"),
+    ], see: ["copy", "unarchive"]),
 ];
 
 pub fn builtin(name: &str) -> Option<&'static BuiltinType> {
