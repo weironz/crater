@@ -118,7 +118,17 @@ docker-release version:
 docker-release-dry-run version:
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts\docker-push-local.ps1 -Version {{version}} -DryRun
 
-# 本地一键版本发布(Unix:改版本 → check → 打包 Linux musl → 提交打 tag → gh release 发布)
+# 仅基于已构建的 Linux musl 产物构建并推送 Docker Hub + ACR 镜像(手动补推用)
+[unix]
+docker-release version:
+    sh scripts/docker-push-local.sh {{version}}
+
+# 仅构建并本地自检 Docker 镜像(不推送)
+[unix]
+docker-release-dry-run version:
+    sh scripts/docker-push-local.sh {{version}} --dry-run
+
+# 本地一键版本发布(Unix:改版本 → check → 打包 Linux musl → 提交打 tag → gh release 发布 → 构建并推送 Docker Hub + ACR 镜像)
 [unix]
 release version:
     #!/usr/bin/env bash
@@ -152,6 +162,7 @@ release version:
     else
         gh release create "$TAG" --title "crater ${TAG}" --generate-notes --verify-tag "$REL_DIR"/*.tar.gz "$REL_DIR/SHA256SUMS"
     fi
+    sh scripts/docker-push-local.sh "$TAG"
 
 # 全量测试
 test:

@@ -7,6 +7,11 @@ on:
       tag:
         description: 要发布的 tag(须已存在,如 v0.1.1)
         required: true
+      deploy:
+        description: 是否在镜像推送完成后部署生产机
+        type: boolean
+        required: false
+        default: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -282,6 +287,7 @@ jobs:
   # 让 CI 去生成 token,等于把凭据写进一个没人会去读的日志。
   deploy:
     needs: image
+    if: ${{ inputs.deploy != false }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
