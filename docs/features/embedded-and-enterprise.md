@@ -101,3 +101,63 @@ crater-core = { version = "0.3.8", default-features = false, features = ["ssh", 
 - `crater-core::executor::HostKeyPolicy::Custom` / `HostKeyPolicy::custom(...)`：回调接收 `(host, port, "SHA256:<base64>")` 直连数据库钉扎指纹。
 - `crater-core::executor::Executor::run_streaming`：实时逐行回调 `OutputStream::{Stdout, Stderr}`。
 - `crater-ir` 保持零 `tokio` / 零网络 / 零数据库 / 同步 `Ctx` 的纯净边界。
+
+## 9. Windows OpenSSH 目标前置条件
+
+`crater` 通过 SSH 管理 Windows 目标时，目标机需先装好并启动 `OpenSSH Server`（`sshd`）。事实采集会先走 POSIX 批量探针，失败后自动回退到 Windows PowerShell 批量探针（见第 5 节）。
+
+### 9.1 `DefaultShell`：`cmd.exe` 还是 PowerShell
+
+`sshd` 默认用 `cmd.exe` 执行远端命令。`crater` 的 Windows 内建资源生成的是 PowerShell 命令（`Get-Service`、`New-Item` 等），**推荐把 `DefaultShell` 设为 PowerShell**，避免命令在 `cmd.exe` 下被二次解析（引号、`|`、`;`、`$` 的转义规则不同）：
+
+```powershell
+# 管理员 PowerShell；Windows PowerShell 5.1（也可改成 pwsh.exe 的路径）
+New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell `
+  -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' `
+  -PropertyType String -Force
+Restart-Service sshd
+```
+
+- 保持默认 `cmd.exe`：`shell` 资源里写的命令按 `cmd.exe` 语法执行；事实采集与 `blockinfile` / `hosts_entry` / `sync_dir` 使用与 shell 无关的 `powershell -EncodedCommand` 包装，在两种 `DefaultShell` 下都可用；`file` / `service` / `copy` / `symlink` / `firewall` 是否经同样的包装，取决于所装 `crater` 版本，拿不准时请直接改成 PowerShell。
+- `Restart-Service sshd` 之后新建的会话才会使用新的 `DefaultShell`。
+
+### 9.2 公钥路径与 ACL
+
+**属于本机 `Administrators` 组的账户**（默认 `sshd_config` 里 `Match Group administrators` 生效）读取的是全局文件，而不是 `~/.ssh/authorized_keys`：
+
+```powershell
+$f = "$env:ProgramData\ssh\administrators_authorized_keys"   # C:\ProgramData\ssh\administrators_authorized_keys
+Add-Content -Path $f -Value 'ssh-ed25519 AAAA... ops@crater'
+# 只允许 Administrators 与 SYSTEM 访问，并去掉继承；ACL 不对 sshd 会直接忽略该文件
+icacls.exe $f /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F'
+```
+
+**普通（非管理员）用户**使用其用户目录下的 `~/.ssh/authorized_keys`（即 `C:\Users\<用户>\.ssh\authorized_keys`）：
+
+```powershell
+$f = "$env:USERPROFILE\.ssh\authorized_keys"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.ssh" | Out-Null
+Add-Content -Path $f -Value 'ssh-ed25519 AAAA... ops@crater'
+icacls.exe $f /inheritance:r /grant "${env:USERNAME}:F" /grant 'SYSTEM:F'
+```
+
+之后用 `crater run --host <ip> --user <用户> --key ~/.ssh/id_ed25519 -- hostname` 验证；也可以用 `--ssh-agent`（Windows OpenSSH Named Pipe / Pageant）。
+
+### 9.3 当前 Windows 内建资源覆盖
+
+下表以本仓库源码为准：凡是资源里存在 `ctx.is_windows()`（`substrate.family=windows`）分支的才算原生支持。
+
+| 资源类型 | Windows 目标 | 说明 |
+| --- | --- | --- |
+| `file` | 支持 | `state: directory` / `touch` / `absent`（`New-Item` / `Remove-Item`）；`mode` / `owner` / `group` 在 Windows 上不生效 |
+| `copy` | 部分支持 | 观测走 `Get-FileHash`（SHA-256）；内容写入经 SFTP/物料通道；`mode` / `owner` / `group` 与 `destroy` 仍调用 POSIX `chmod` / `chown` / `rm`，Windows 上请不要设置这些字段 |
+| `service` | 支持 | `Get-Service` / `Start-Service` / `Stop-Service` / `Restart-Service` / `Set-Service`（启停与开机自启） |
+| `symlink` | 支持 | 创建符号链接通常需要管理员权限或开启开发者模式 |
+| `firewall` | 支持 | Windows 防火墙入站规则（`New-NetFirewallRule`，名称 `Crater-<action>-<proto>-<port>`），按端口/协议/允许或拒绝 |
+| `blockinfile` | 支持 | 读取走 PowerShell，写回经 `write_file`（CRLF 换行） |
+| `hosts_entry` | 支持 | 操作 `C:\Windows\System32\drivers\etc\hosts` |
+| `sync_dir` | 支持 | 通过 `robocopy /E`（`purge` 时 `/PURGE`）同步，退出码 ≥ 8 视为失败 |
+| `shell` | 可用（命令原样交给 `DefaultShell`） | 命令需自行匹配 `cmd.exe` / PowerShell 语法 |
+| `repo` 及包/运行时/主机类等其余资源 | **不支持** | 源码中无 Windows 分支，仍面向 Linux（apt/yum、`systemd` 等）；Windows 目标请改用 `shell` 或 L3 插件 |
+
+> 判定依据：资源实现里存在 `ctx.is_windows()` 分支；未在表中列出的资源一律视为不支持 Windows。变更记录见 [`CHANGELOG.md`](../../CHANGELOG.md)。

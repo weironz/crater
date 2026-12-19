@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Crater L3 plugin demo (protocol v1): resource type `demo_file`.
+
+Manages a small text file on the machine running the plugin (the crater
+control host):
+
+    - demo_file:
+        path: /tmp/crater-demo/hello.txt
+        content: "hello from an L3 plugin"
+
+Protocol: crater spawns this executable once per call, writes ONE JSON line to
+stdin and reads ONE JSON line from stdout. Ops: describe, observe, diff,
+apply, destroy. Standard library only.
+"""
+import json
+import os
+import sys
+
+PROTOCOL = 1
+NAME = "demo_file"
+DOC = "Demo L3 resource: a text file with given content"
+
+
+def arg(args, key, default=None):
+    value = args.get(key, default)
+    return default if value is None else str(value)
+
+
+def observe(args):
+    path = arg(args, "path")
+    if not path:
+        raise ValueError("`path` is required")
+    if not os.path.isfile(path):
+        return {"present": False, "fields": {}}
+    with open(path, encoding="utf-8", newline="") as f:
+        return {"present": True, "fields": {"content": f.read()}}
+
+
+def diff(args, observed):
+    want = arg(args, "content", "")
+    if not observed.get("present"):
+        return {"kind": "create", "fields": [{"field": "content", "from": None, "to": want}]}
+    have = observed.get("fields", {}).get("content", "")
+    if have == want:
+        return {"kind": "ok"}
+    return {"kind": "update", "fields": [{"field": "content", "from": have, "to": want}]}
+
+
+def apply(args, change):
+    kind = change.get("kind")
+    if kind == "ok":
+        return "ok"
+    if kind == "destroy":
+        return destroy(args)
+    if kind not in ("create", "update"):
+        raise ValueError("cannot apply change kind `%s`" % kind)
+    path = arg(args, "path")
+    if not path:
+        raise ValueError("`path` is required")
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(arg(args, "content", ""))
+    return "changed"
+
+
+def destroy(args):
+    path = arg(args, "path")
+    if not path:
+        raise ValueError("`path` is required")
+    if not os.path.isfile(path):
+        return "ok"
+    os.remove(path)
+    return "changed"
+
+
+def handle(req):
+    op = req.get("op")
+    args = req.get("args") or {}
+    if op == "describe":
+        return {"status": "described", "protocol": PROTOCOL, "name": NAME, "doc": DOC}
+    if op == "observe":
+        return {"status": "observed", "observed": observe(args)}
+    if op == "diff":
+        return {"status": "diffed", "change": diff(args, req.get("observed") or {})}
+    if op == "apply":
+        return {"status": "applied", "outcome": apply(args, req.get("change") or {})}
+    if op == "destroy":
+        return {"status": "applied", "outcome": destroy(args)}
+    return {"status": "error", "message": "unknown op `%s`" % op}
+
+
+def main():
+    try:
+        line = sys.stdin.readline()
+        resp = handle(json.loads(line))
+    except Exception as e:  # report protocol-level errors as JSON, exit 0
+        resp = {"status": "error", "message": str(e)}
+    sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

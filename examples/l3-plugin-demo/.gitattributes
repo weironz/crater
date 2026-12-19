@@ -1,0 +1,2 @@
+# The plugin is a shebang script: CRLF would break `#!/usr/bin/env python3`.
+crater-plugin-demo text eol=lf
