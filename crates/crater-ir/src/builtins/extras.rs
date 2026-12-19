@@ -55,10 +55,15 @@ impl ResourceType for Symlink {
 
     fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
         let path = arg_str(args, "path")?;
-        let (code, out) = ctx.probe(&format!(
-            "if [ -L {p} ]; then printf 'link\\t'; readlink {p}; elif [ -e {p} ]; then echo 'exists'; else exit 1; fi",
-            p = sh(path)
-        ))?;
+        let probe_cmd = if ctx.is_windows() {
+            crate::os_shell::ps_symlink_observe(path)
+        } else {
+            format!(
+                "if [ -L {p} ]; then printf 'link\\t'; readlink {p}; elif [ -e {p} ]; then echo 'exists'; else exit 1; fi",
+                p = sh(path)
+            )
+        };
+        let (code, out) = ctx.probe(&probe_cmd)?;
         if code != 0 {
             return Ok(Observed::absent());
         }
@@ -104,6 +109,19 @@ impl ResourceType for Symlink {
     fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _change: &Change) -> Result<Outcome> {
         let path = arg_str(args, "path")?;
         let want_present = arg_str_opt(args, "state").unwrap_or("present") == "present";
+        if ctx.is_windows() {
+            let target = if want_present {
+                arg_str(args, "target")?
+            } else {
+                ""
+            };
+            let force = arg_bool(args, "force").unwrap_or(true);
+            run_ok(
+                ctx,
+                &crate::os_shell::ps_symlink_apply(path, target, want_present, force),
+            )?;
+            return Ok(Outcome::Changed);
+        }
         if !want_present {
             run_ok(ctx, &format!("rm -f {}", sh(path)))?;
             return Ok(Outcome::Changed);
@@ -488,6 +506,21 @@ impl ResourceType for Firewall {
     fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
         let port = arg_int(args, "port")?;
         let proto = arg_str_opt(args, "proto").unwrap_or("tcp");
+        let action = arg_str_opt(args, "action").unwrap_or("allow");
+        if ctx.is_windows() {
+            let (code, _) =
+                ctx.probe(&crate::os_shell::ps_firewall_observe(port, proto, action))?;
+            return if code == 0 {
+                Ok(Observed::present([
+                    ("backend", "windows".into()),
+                    ("port", format!("{port}/{proto}")),
+                ]))
+            } else {
+                let mut obs = Observed::absent();
+                obs.fields.insert("backend".into(), "windows".into());
+                Ok(obs)
+            };
+        }
         let backend = firewall_backend(ctx, args);
         let probe_cmd = match backend.as_str() {
             "ufw" => format!("ufw status | grep -qE '\\b{port}/{proto}\\b'"),
@@ -532,6 +565,13 @@ impl ResourceType for Firewall {
         let proto = arg_str_opt(args, "proto").unwrap_or("tcp");
         let action = arg_str_opt(args, "action").unwrap_or("allow");
         let want_present = arg_str_opt(args, "state").unwrap_or("present") == "present";
+        if ctx.is_windows() {
+            run_ok(
+                ctx,
+                &crate::os_shell::ps_firewall_apply(port, proto, action, want_present),
+            )?;
+            return Ok(Outcome::Changed);
+        }
         let backend = firewall_backend(ctx, args);
         let cmd = match (backend.as_str(), want_present) {
             ("ufw", true) => {

@@ -33,10 +33,14 @@ impl ResourceType for Copy {
 
     fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
         let dest = arg_str(args, "dest")?;
-        let cmd = format!(
-            "test -f {d} && sha256sum {d} | cut -d' ' -f1 && stat -c '%a\n%U\n%G' {d}",
-            d = sh(dest)
-        );
+        let cmd = if ctx.is_windows() {
+            crate::os_shell::ps_copy_sha256_probe(dest)
+        } else {
+            format!(
+                "test -f {d} && sha256sum {d} | cut -d' ' -f1 && stat -c '%a\n%U\n%G' {d}",
+                d = sh(dest)
+            )
+        };
         let (code, out) = ctx.probe(&cmd)?;
         if code != 0 {
             return Ok(Observed::absent());

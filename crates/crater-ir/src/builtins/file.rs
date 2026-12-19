@@ -20,8 +20,12 @@ impl ResourceType for File {
 
     fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
         let path = arg_str(args, "path")?;
-        // 一趟 stat 拿全类型/权限/属主 —— 少一次往返就是少一次 SSH 延迟。
-        let cmd = format!("stat -c '%F{SEP}%a{SEP}%U{SEP}%G' {}", sh(path));
+        let cmd = if ctx.is_windows() {
+            crate::os_shell::ps_file_observe(path, SEP)
+        } else {
+            // 一趟 stat 拿全类型/权限/属主 —— 少一次往返就是少一次 SSH 延迟。
+            format!("stat -c '%F{SEP}%a{SEP}%U{SEP}%G' {}", sh(path))
+        };
         let (code, out) = ctx.probe(&cmd)?;
         if code != 0 {
             return Ok(Observed::absent());
@@ -91,6 +95,13 @@ impl ResourceType for File {
         // 那对退役是对的,对 apply 是灾难:此前 Destroy 变更被路由过去,
         // 删除静默变成空操作还报 ok,真机上 nginx 的 sites-enabled/default
         // 就是这么在 plan 里"将删除"、执行后依然活着的。
+        if ctx.is_windows() {
+            if !matches!(state, "absent" | "directory" | "touch") {
+                anyhow::bail!("未知 state `{state}`");
+            }
+            run_ok(ctx, &crate::os_shell::ps_file_apply(path, state))?;
+            return Ok(Outcome::Changed);
+        }
         if state == "absent" {
             run_ok(ctx, &format!("rm -rf {}", sh(path)))?;
             return Ok(Outcome::Changed);
@@ -120,6 +131,10 @@ impl ResourceType for File {
             return Ok(Outcome::Ok);
         }
         let path = arg_str(args, "path")?;
+        if ctx.is_windows() {
+            run_ok(ctx, &crate::os_shell::ps_file_apply(path, "absent"))?;
+            return Ok(Outcome::Changed);
+        }
 
         // **挂载点不归 file 管。**
         //

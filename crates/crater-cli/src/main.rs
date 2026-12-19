@@ -910,6 +910,12 @@ enum Cmd {
         /// `--offline` 选择 Site Seed 用的静态 inventory；pull 阶段不 SSH。
         #[arg(short = 'i', long, value_name = "FILE", requires = "offline")]
         inventory: Option<PathBuf>,
+        /// 使用 Ed25519 公钥校验拉取产物(或本地镜像/包目录内的签名文件)
+        #[arg(long, env = "CRATER_VERIFY_PUBKEY", value_name = "FILE")]
+        verify_pubkey: Option<PathBuf>,
+        /// 显式指定分离签名 `.sig` 文件路径
+        #[arg(long, value_name = "FILE")]
+        sig: Option<PathBuf>,
     },
     /// 推上 registry
     ///
@@ -1528,6 +1534,8 @@ async fn run_main() -> Result<()> {
             full,
             offline,
             inventory,
+            verify_pubkey,
+            sig,
         } => {
             // 先按 crater 包拉(摊回文件);不是包就退回"只收进本地存储" ——
             // 闭包要用的容器镜像走的正是后一条。
@@ -1535,7 +1543,7 @@ async fn run_main() -> Result<()> {
                 .as_deref()
                 .map(target::offline_platform_from_inventory)
                 .transpose()?;
-            match pkg::pull(
+            let res = match pkg::pull(
                 &reference,
                 into.as_deref(),
                 full,
@@ -1550,7 +1558,36 @@ async fn run_main() -> Result<()> {
                     images::pull_image(&reference).await
                 }
                 Err(e) => Err(e),
+            };
+            res?;
+            if let Some(ref pubkey_path) = verify_pubkey {
+                let target_file = into
+                    .as_deref()
+                    .filter(|p| p.is_file())
+                    .map(Path::to_path_buf)
+                    .or_else(|| {
+                        into.as_deref()
+                            .map(|d| d.join("blueprint.yaml"))
+                            .filter(|p| p.is_file())
+                    });
+                let Some(file_to_verify) = target_file else {
+                    anyhow::bail!(
+                        "已启用 --verify-pubkey，但未找到可校验的拉取产物文件（请配合 --into <FILE> 或确认包内含 blueprint.yaml）"
+                    );
+                };
+                let sig_path = sig.unwrap_or_else(|| {
+                    let mut s = file_to_verify.as_os_str().to_os_string();
+                    s.push(".sig");
+                    PathBuf::from(s)
+                });
+                let pk = std::fs::read_to_string(pubkey_path)?;
+                let signature = std::fs::read_to_string(&sig_path).map_err(|e| {
+                    anyhow::anyhow!("读取签名文件 {} 失败: {e}", sig_path.display())
+                })?;
+                crater_core::signing::verify_file(&file_to_verify, &signature, &pk)?;
+                say!("✓ 已通过 Ed25519 签名校验: {}", file_to_verify.display());
             }
+            Ok(())
         }
         Cmd::Push {
             arg1,

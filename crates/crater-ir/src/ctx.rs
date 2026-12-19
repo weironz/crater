@@ -75,6 +75,9 @@ impl Ctx for LocalCtx {
     fn place_material(&self, name: &str, dest: &str) -> anyhow::Result<()> {
         anyhow::bail!("本机上下文不解析物料(`{name}` → {dest});离线闭包由执行层提供")
     }
+    fn is_windows(&self) -> bool {
+        cfg!(windows)
+    }
 }
 
 /// 脚本化的假目标:按"命令前缀 → (退出码, 输出)"应答,并**记录每一条命令**。
@@ -86,6 +89,7 @@ pub struct FakeCtx {
     // Mutex 而不是 RefCell:`Ctx` 要求 Send + Sync(并发调度会跨线程借它)。
     log: Mutex<Vec<Call>>,
     files: Mutex<BTreeMap<String, String>>,
+    windows: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +121,14 @@ impl FakeCtx {
             responses: Vec::new(),
             log: Mutex::new(Vec::new()),
             files: Mutex::new(BTreeMap::new()),
+            windows: false,
         }
+    }
+
+    /// Configure this fake target to report `ctx.is_windows() == true`.
+    pub fn windows(mut self) -> Self {
+        self.windows = true;
+        self
     }
 
     /// 命令中**包含** `needle` 时返回该应答;先注册的先匹配。
@@ -167,6 +178,9 @@ impl Ctx for FakeCtx {
     fn probe(&self, cmd: &str) -> anyhow::Result<(i32, String)> {
         self.log.lock().unwrap().push(Call::Probe(cmd.to_string()));
         Ok(self.answer(cmd))
+    }
+    fn is_windows(&self) -> bool {
+        self.windows
     }
     fn run(&self, cmd: &str) -> anyhow::Result<(i32, String)> {
         self.log.lock().unwrap().push(Call::Run(cmd.to_string()));

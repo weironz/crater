@@ -249,6 +249,9 @@ impl<'a> MaterialCtx<'a> {
 }
 
 impl Ctx for MaterialCtx<'_> {
+    fn is_windows(&self) -> bool {
+        crater_ir::os_shell::is_windows(&self.scope)
+    }
     fn probe(&self, cmd: &str) -> Result<(i32, String)> {
         self.inner.probe(cmd)
     }

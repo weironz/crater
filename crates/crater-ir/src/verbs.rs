@@ -238,6 +238,11 @@ pub trait Ctx: Send + Sync {
     fn render_material(&self, _name: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
+
+    /// Returns `true` when the target host runs Windows / PowerShell.
+    fn is_windows(&self) -> bool {
+        false
+    }
 }
 
 /// 资源类型的契约。

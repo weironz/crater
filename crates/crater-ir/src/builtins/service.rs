@@ -21,14 +21,18 @@ impl ResourceType for Service {
 
     fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
         let name = arg_str(args, "name")?;
-        // is-active / is-enabled 都以非零退出表达"否",所以用 `|| true` 收口,
-        // 再靠输出文本判断 —— 否则会把"服务停着"误当成"探测失败"。
-        let cmd = format!(
-            "{{ systemctl is-active {n} || true; }} | head -1; printf '{SEP}'; \
-             {{ systemctl is-enabled {n} 2>/dev/null || true; }} | head -1; printf '{SEP}'; \
-             systemctl list-unit-files {n} --no-legend --no-pager 2>/dev/null | head -1",
-            n = sh(name)
-        );
+        let cmd = if ctx.is_windows() {
+            crate::os_shell::ps_service_observe(name, SEP)
+        } else {
+            // is-active / is-enabled 都以非零退出表达"否",所以用 `|| true` 收口,
+            // 再靠输出文本判断 —— 否则会把"服务停着"误当成"探测失败"。
+            format!(
+                "{{ systemctl is-active {n} || true; }} | head -1; printf '{SEP}'; \
+                 {{ systemctl is-enabled {n} 2>/dev/null || true; }} | head -1; printf '{SEP}'; \
+                 systemctl list-unit-files {n} --no-legend --no-pager 2>/dev/null | head -1",
+                n = sh(name)
+            )
+        };
         let (_, out) = ctx.probe(&cmd)?;
         let parts: Vec<&str> = out.split(SEP).collect();
         let active = parts.first().map(|s| s.trim()).unwrap_or_default();
@@ -111,9 +115,6 @@ impl ResourceType for Service {
     fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, change: &Change) -> Result<Outcome> {
         let name = arg_str(args, "name")?;
         let want_state = arg_str_opt(args, "state").unwrap_or("started");
-        // 上游改过 unit 文件时必须先 daemon-reload,否则 systemd 还认旧的。
-        run_ok(ctx, "systemctl daemon-reload")?;
-
         let restart_needed = change
             .fields()
             .iter()
@@ -123,6 +124,15 @@ impl ResourceType for Service {
             (_, true) | ("restarted", _) => "restart",
             _ => "start",
         };
+        if ctx.is_windows() {
+            run_ok(
+                ctx,
+                &crate::os_shell::ps_service_apply(name, verb, arg_bool(args, "enabled")),
+            )?;
+            return Ok(Outcome::Changed);
+        }
+        // 上游改过 unit 文件时必须先 daemon-reload,否则 systemd 还认旧的。
+        run_ok(ctx, "systemctl daemon-reload")?;
         run_ok(ctx, &format!("systemctl {verb} {}", sh(name)))?;
 
         if let Some(enabled) = arg_bool(args, "enabled") {
@@ -141,6 +151,13 @@ impl ResourceType for Service {
         // 容忍 exit 5(unit 不存在):observe 与 destroy 之间 unit 可能已被别的
         // 东西移走(比如同一轮里包被卸了)。那不是失败,是"已经没了"。
         let name = arg_str(args, "name")?;
+        if ctx.is_windows() {
+            run_ok(
+                ctx,
+                &crate::os_shell::ps_service_apply(name, "stop", Some(false)),
+            )?;
+            return Ok(Outcome::Changed);
+        }
         for verb in ["stop", "disable"] {
             let (code, out) = ctx.run(&format!("systemctl {verb} {}", sh(name)))?;
             if code != 0 && code != 5 {

@@ -117,6 +117,12 @@ pub(crate) struct TargetOpts {
     /// 在 plan/apply 预览中输出脱敏后的行级 unified diff
     #[arg(long)]
     pub(crate) diff: bool,
+    /// 使用 Ed25519 公钥校验离线闭包/制品签名(也可通过 `CRATER_VERIFY_PUBKEY` 指定)
+    #[arg(long, env = "CRATER_VERIFY_PUBKEY", value_name = "FILE")]
+    pub(crate) verify_pubkey: Option<PathBuf>,
+    /// 离线闭包分离签名文件路径(默认 `<closure>.sig`)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) closure_sig: Option<PathBuf>,
 }
 
 impl fmt::Debug for TargetOpts {

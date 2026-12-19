@@ -1782,6 +1782,21 @@ fn base_dir(path: &Path) -> PathBuf {
 fn open_closure(
     target: &TargetOpts,
 ) -> Result<(Box<dyn BlobSource>, BlobMap, crate::material_ctx::ImageMap)> {
+    if let (Some(closure_path), Some(pubkey_path)) =
+        (target.closure.as_deref(), target.verify_pubkey.as_deref())
+    {
+        let sig_path = target.closure_sig.clone().unwrap_or_else(|| {
+            let mut s = closure_path.as_os_str().to_os_string();
+            s.push(".sig");
+            PathBuf::from(s)
+        });
+        let pk = std::fs::read_to_string(pubkey_path)
+            .with_context(|| format!("读取验签公钥 {} 失败", pubkey_path.display()))?;
+        let sig = std::fs::read_to_string(&sig_path)
+            .with_context(|| format!("读取闭包签名 {} 失败", sig_path.display()))?;
+        crater_core::signing::verify_file(closure_path, &sig, &pk)?;
+        say!("✓ 离线闭包签名校验通过: {}", closure_path.display());
+    }
     let (src, images) = crate::blob_source::open(target.closure.as_deref())?;
     let blobs = crate::blob_source::blob_map(src.as_ref())?;
     // 没给 `--closure` 就一个字不印:那不是"空闭包",是压根没有闭包。
@@ -2064,14 +2079,41 @@ fn print_plan_with_diff(
             }
         }
         if show_diff
-            && item.ty == "template"
+            && matches!(item.ty.as_str(), "template" | "copy")
             && matches!(item.change, Change::Create(_) | Change::Update(_))
         {
-            if let (Some(mat), Some(dest)) = (
-                item.args.get("material").and_then(|v| v.as_str()),
-                item.args.get("dest").and_then(|v| v.as_str()),
-            ) {
-                if let Ok(Some(rendered)) = ctx.render_material(mat) {
+            if let Some(dest) = item.args.get("dest").and_then(|v| v.as_str()) {
+                let desired = if item.ty == "template" {
+                    item.args
+                        .get("material")
+                        .and_then(|v| v.as_str())
+                        .and_then(|mat| ctx.render_material(mat).ok().flatten())
+                        .map(|s| {
+                            (
+                                format!(
+                                    "desired:{mat_name}",
+                                    mat_name = item
+                                        .args
+                                        .get("material")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("template")
+                                ),
+                                s,
+                            )
+                        })
+                } else if let Some(content) = item.args.get("content").and_then(|v| v.as_str()) {
+                    Some(("desired:content".to_string(), content.to_string()))
+                } else if let Some(src) = item.args.get("src").and_then(|v| v.as_str()) {
+                    let src_path = Path::new(src);
+                    std::fs::read(src_path)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .map(|s| (format!("desired:{src}"), s))
+                } else {
+                    None
+                };
+
+                if let Some((desired_label, rendered)) = desired {
                     let old_raw = match ctx
                         .probe(&format!("cat {}", crater_core::executor::sh_quote(dest)))
                     {
@@ -2082,7 +2124,7 @@ fn print_plan_with_diff(
                     let new = secrets.redact(&rendered);
                     let udiff = crater_core::diff::unified_diff(
                         &format!("remote:{dest}"),
-                        &format!("desired:{mat}"),
+                        &desired_label,
                         &old,
                         &new,
                         3,
