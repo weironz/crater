@@ -421,8 +421,8 @@ fn lint_type_and_args(
     line: Option<usize>,
     push: &mut impl FnMut(Severity, String, Option<usize>, String),
 ) {
-    if custom.contains(ty) {
-        return; // 自定义类型的参数由其 `args:` 契约管,交给 plan 期
+    if custom.contains(ty) || crate::plugin::get_plugin(ty).is_some() {
+        return; // 自定义类型(L2)/外部插件(L3)的参数由自身契约管,交给 plan 期
     }
     let Some(b) = crate::types::builtin(ty) else {
         let hint = crate::types::suggest(ty)

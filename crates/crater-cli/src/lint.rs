@@ -162,6 +162,9 @@ fn check_one(path: PathBuf, explicit: bool) -> FileReport {
             outcome: Outcome::NotABlueprint,
         };
     }
+    if let Some(dir) = path.parent() {
+        let _ = crate::plugin_host::discover_and_register(&[dir.join("plugins")]);
+    }
     match parse::blueprint_from_path(&path) {
         Ok(bp) => {
             let diags = lint::lint(&bp);

@@ -1593,6 +1593,53 @@ mod ssh {
             Ok(())
         }
 
+        fn is_windows_remote_path(path: &str) -> bool {
+            let b = path.as_bytes();
+            (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'))
+                || path.starts_with("\\\\")
+        }
+
+        fn ps_literal(s: &str) -> String {
+            format!("'{}'", s.replace('\'', "''"))
+        }
+
+        fn mkdir_parent_cmd(path: &str) -> String {
+            if Self::is_windows_remote_path(path) {
+                let p = Self::ps_literal(path);
+                format!(
+                    "$d = Split-Path -Parent {p}; if ($d) {{ New-Item -ItemType Directory -Path $d -Force | Out-Null }}"
+                )
+            } else {
+                format!("mkdir -p \"$(dirname {})\"", sh_quote(path))
+            }
+        }
+
+        fn replace_file_cmd(tmp: &str, dest: &str) -> String {
+            if Self::is_windows_remote_path(dest) {
+                format!(
+                    "Move-Item -LiteralPath {} -Destination {} -Force",
+                    Self::ps_literal(tmp),
+                    Self::ps_literal(dest)
+                )
+            } else {
+                format!("mv -f {} {}", sh_quote(tmp), sh_quote(dest))
+            }
+        }
+
+        fn remove_file_cmd(path: &str) -> String {
+            if Self::is_windows_remote_path(path) {
+                format!(
+                    "Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue",
+                    Self::ps_literal(path)
+                )
+            } else {
+                format!("rm -f {}", sh_quote(path))
+            }
+        }
+
         /// Core streaming upload used by both `put_file` (from disk) and
         /// `write_file` (from memory slice).
         async fn upload_reader<R: tokio::io::AsyncRead + Unpin>(
@@ -1601,7 +1648,6 @@ mod ssh {
             path: &str,
         ) -> crate::Result<()> {
             let tok = unique_token();
-            let q_path = sh_quote(path);
 
             if self.endpoint.options.become_cfg.is_some() {
                 // Privileged destination may be inside a root-only 0700 directory:
@@ -1647,11 +1693,10 @@ mod ssh {
                 // temp file via SFTP, then atomically rename into place (avoids
                 // ETXTBSY on running binaries and partial writes on failure).
                 let tmp = format!("{path}.crater-tmp.{tok}");
-                let q_tmp = sh_quote(&tmp);
                 match self.open_sftp().await {
                     Ok(sftp) => {
                         let mk = self
-                            .exec_unprivileged(&format!("mkdir -p \"$(dirname {q_path})\""))
+                            .exec_unprivileged(&Self::mkdir_parent_cmd(path))
                             .await?;
                         if !mk.ok() {
                             let _ = sftp.close().await;
@@ -1670,16 +1715,16 @@ mod ssh {
                             return Err(e);
                         }
                         // Try SFTP rename first (uses posix-rename@openssh.com when
-                        // available); fall back to `mv -f` if the server implements
-                        // strict SFTP v3 rename that refuses overwriting existing files.
+                        // available); fall back to OS-aware force-replace if the server
+                        // refuses overwriting existing files.
                         let renamed = sftp.rename(&tmp, path).await.is_ok();
                         let _ = sftp.close().await;
                         if !renamed {
                             let mv = self
-                                .exec_unprivileged(&format!("mv -f {q_tmp} {q_path}"))
+                                .exec_unprivileged(&Self::replace_file_cmd(&tmp, path))
                                 .await?;
                             if !mv.ok() {
-                                let _ = self.exec_unprivileged(&format!("rm -f {q_tmp}")).await;
+                                let _ = self.exec_unprivileged(&Self::remove_file_cmd(&tmp)).await;
                                 anyhow::bail!(
                                     "write_file {path}:临时文件重命名失败(code {}):{}",
                                     mv.code,
@@ -1692,10 +1737,10 @@ mod ssh {
                     Err(_) => {
                         self.exec_stream_upload(reader, &tmp, false).await?;
                         let mv = self
-                            .exec_unprivileged(&format!("mv -f {q_tmp} {q_path}"))
+                            .exec_unprivileged(&Self::replace_file_cmd(&tmp, path))
                             .await?;
                         if !mv.ok() {
-                            let _ = self.exec_unprivileged(&format!("rm -f {q_tmp}")).await;
+                            let _ = self.exec_unprivileged(&Self::remove_file_cmd(&tmp)).await;
                             anyhow::bail!(
                                 "write_file {path}:临时文件重命名失败(code {}):{}",
                                 mv.code,
