@@ -14,9 +14,12 @@ fn workspace() -> PathBuf {
         .to_path_buf()
 }
 
-fn crater(args: &[&str]) -> Output {
+/// 每个测试独享一个 HOME:机群锁、状态记录、物料缓存都落在 `$HOME/.crater`,
+/// 并行测试共用真实 HOME 会互相撞锁(多个测试用同名蓝图)。
+fn crater(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_crater"))
         .args(args)
+        .env("HOME", home)
         .current_dir(workspace())
         .output()
         .expect("run crater")
@@ -63,7 +66,7 @@ fn apply_creates_reality_then_reruns_clean() {
     let bp = bp.to_str().unwrap();
 
     // 1) 第一次:全部创建
-    let first = crater(&["apply", "-f", bp]);
+    let first = crater(&d.path().join("home"), &["apply", "-f", bp]);
     assert!(first.status.success(), "{}", stdout(&first));
     assert!(
         stdout(&first).contains("changed=2 ok=0"),
@@ -81,7 +84,7 @@ fn apply_creates_reality_then_reruns_clean() {
     assert_eq!(mode_of(&root.join("app.env")), 0o600);
 
     // 3) 立刻重跑:一次写入都不该再发生
-    let second = crater(&["apply", "-f", bp]);
+    let second = crater(&d.path().join("home"), &["apply", "-f", bp]);
     let out = stdout(&second);
     assert!(out.contains("+0 ~0 -0 ✓2"), "{out}");
     assert!(out.contains("无需变更"), "{out}");
@@ -93,12 +96,12 @@ fn apply_repairs_only_what_drifted() {
     let root = d.path().join("target");
     let bp = blueprint(d.path(), &root);
     let bp = bp.to_str().unwrap();
-    crater(&["apply", "-f", bp]);
+    crater(&d.path().join("home"), &["apply", "-f", bp]);
 
     // 只把内容弄脏,权限和目录都不动
     std::fs::write(root.join("app.env"), "PORT=1\n").unwrap();
 
-    let out = stdout(&crater(&["apply", "-f", bp]));
+    let out = stdout(&crater(&d.path().join("home"), &["apply", "-f", bp]));
     assert!(out.contains("~1"), "只该修一处:{out}");
     assert!(out.contains("✓1"), "没漂的那项该保持不动:{out}");
     assert_eq!(
@@ -113,7 +116,10 @@ fn dry_run_apply_is_just_a_plan() {
     let root = d.path().join("target");
     let bp = blueprint(d.path(), &root);
 
-    let out = stdout(&crater(&["apply", "-f", bp.to_str().unwrap(), "--dry-run"]));
+    let out = stdout(&crater(
+        &d.path().join("home"),
+        &["apply", "-f", bp.to_str().unwrap(), "--dry-run"],
+    ));
     assert!(out.contains("+2"), "{out}");
     assert!(!root.exists(), "--dry-run 写了东西:{out}");
 }
@@ -124,7 +130,10 @@ fn set_overrides_reach_the_written_file() {
     let root = d.path().join("target");
     let bp = blueprint(d.path(), &root);
 
-    crater(&["apply", "-f", bp.to_str().unwrap(), "--set", "port=9443"]);
+    crater(
+        &d.path().join("home"),
+        &["apply", "-f", bp.to_str().unwrap(), "--set", "port=9443"],
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("app.env")).unwrap(),
         "PORT=9443\n"
@@ -145,7 +154,10 @@ fn lint_errors_stop_apply_before_touching_anything() {
     )
     .unwrap();
 
-    let o = crater(&["apply", "-f", p.to_str().unwrap()]);
+    let o = crater(
+        &d.path().join("home"),
+        &["apply", "-f", p.to_str().unwrap()],
+    );
     assert!(!o.status.success());
     assert!(!root.exists(), "lint 失败却已经动了目标");
     assert!(String::from_utf8_lossy(&o.stderr).contains("service"));
@@ -173,7 +185,10 @@ resources:
     )
     .unwrap();
 
-    let o = crater(&["apply", "-f", p.to_str().unwrap()]);
+    let o = crater(
+        &d.path().join("home"),
+        &["apply", "-f", p.to_str().unwrap()],
+    );
     assert!(!o.status.success(), "{}", stdout(&o));
     assert!(!root.join("bin").exists(), "不该留下半成品");
 }
@@ -224,7 +239,10 @@ resources:
     )
     .unwrap();
 
-    let o = crater(&["apply", "-f", p.to_str().unwrap()]);
+    let o = crater(
+        &d.path().join("home"),
+        &["apply", "-f", p.to_str().unwrap()],
+    );
     assert!(o.status.success(), "{}", stdout(&o));
     // 变体按**目标机实际架构**选出,不是作者猜的
     assert!(
@@ -239,7 +257,10 @@ resources:
     assert_eq!(mode_of(&root.join("tool")), 0o755);
 
     // 幂等:内容寻址一致 → 第二次零变更
-    let again = stdout(&crater(&["apply", "-f", p.to_str().unwrap()]));
+    let again = stdout(&crater(
+        &d.path().join("home"),
+        &["apply", "-f", p.to_str().unwrap()],
+    ));
     assert!(again.contains("✓1"), "{again}");
 }
 
@@ -269,7 +290,10 @@ resources:
     )
     .unwrap();
 
-    let o = crater(&["apply", "-f", p.to_str().unwrap()]);
+    let o = crater(
+        &d.path().join("home"),
+        &["apply", "-f", p.to_str().unwrap()],
+    );
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("摘要不符"), "{err}");
@@ -299,7 +323,10 @@ resources:
     )
     .unwrap();
 
-    let o = crater(&["apply", "-f", p.to_str().unwrap()]);
+    let o = crater(
+        &d.path().join("home"),
+        &["apply", "-f", p.to_str().unwrap()],
+    );
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("拒绝装半套"), "{err}");
