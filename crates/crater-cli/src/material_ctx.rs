@@ -14,6 +14,7 @@ use anyhow::{bail, Context as _, Result};
 use crater_ir::eval::Scope;
 use crater_ir::ir::MaterialKind;
 use crater_ir::materials::{self, MaterialPlan};
+use crater_ir::os_shell::{ps_cmd_safe, ps_copy_sha256_probe, ps_quote};
 use crater_ir::verbs::{sh, Ctx};
 use crater_ir::Blueprint;
 
@@ -187,15 +188,30 @@ impl<'a> MaterialCtx<'a> {
             );
         }
         let url = &plan.source;
-        let cmd = format!(
-            "mkdir -p \"$(dirname {d})\" && \
-             if command -v curl >/dev/null 2>&1; then curl -fsSL {u} -o {d}; \
-             elif command -v wget >/dev/null 2>&1; then wget -qO {d} {u}; \
-             else echo 'no curl/wget on target' >&2; exit 127; fi",
-            d = sh(dest),
-            u = sh(url)
-        );
-        let (code, out) = self.inner.run(&cmd)?;
+        let cmd = if self.is_windows() {
+            let d = ps_quote(dest);
+            let u = ps_quote(url);
+            format!(
+                "$dir = Split-Path -Parent {d}; \
+                 if ($dir) {{ New-Item -ItemType Directory -Force -Path $dir | Out-Null }}; \
+                 if (Get-Command curl.exe -ErrorAction SilentlyContinue) {{ \
+                     & curl.exe -fsSL {u} -o {d}; \
+                     if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} \
+                 }} else {{ \
+                     Invoke-WebRequest -UseBasicParsing -Uri {u} -OutFile {d} -ErrorAction Stop \
+                 }}"
+            )
+        } else {
+            format!(
+                "mkdir -p \"$(dirname {d})\" && \
+                 if command -v curl >/dev/null 2>&1; then curl -fsSL {u} -o {d}; \
+                 elif command -v wget >/dev/null 2>&1; then wget -qO {d} {u}; \
+                 else echo 'no curl/wget on target' >&2; exit 127; fi",
+                d = sh(dest),
+                u = sh(url)
+            )
+        };
+        let (code, out) = self.run(&cmd)?;
         if code != 0 {
             bail!(
                 "物料 `{}` 下载失败(exit {code}):{url}\n{}",
@@ -232,12 +248,21 @@ impl<'a> MaterialCtx<'a> {
         let Some(want) = &plan.sha256 else {
             return Ok(());
         };
-        let (code, out) = self
-            .inner
-            .probe(&format!("sha256sum {} | cut -d' ' -f1", sh(dest)))?;
+        let (code, out) = if self.is_windows() {
+            self.probe(&ps_copy_sha256_probe(dest))?
+        } else {
+            self.probe(&format!("sha256sum {} | cut -d' ' -f1", sh(dest)))?
+        };
         let got = out.trim();
         if code != 0 || got != want {
-            let _ = self.inner.run(&format!("rm -f {}", sh(dest)));
+            let _ = if self.is_windows() {
+                self.run(&format!(
+                    "Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue",
+                    ps_quote(dest)
+                ))
+            } else {
+                self.run(&format!("rm -f {}", sh(dest)))
+            };
             bail!(
                 "物料 `{}` 摘要不符 —— 期望 {want},实得 {}(已删除落地文件)",
                 plan.name,
@@ -250,16 +275,29 @@ impl<'a> MaterialCtx<'a> {
 
 impl Ctx for MaterialCtx<'_> {
     fn is_windows(&self) -> bool {
-        crater_ir::os_shell::is_windows(&self.scope)
+        self.inner.is_windows() || crater_ir::os_shell::is_windows(&self.scope)
     }
     fn probe(&self, cmd: &str) -> Result<(i32, String)> {
-        self.inner.probe(cmd)
+        if self.is_windows() {
+            self.inner.probe(&ps_cmd_safe(cmd))
+        } else {
+            self.inner.probe(cmd)
+        }
     }
     fn run(&self, cmd: &str) -> Result<(i32, String)> {
-        self.inner.run(cmd)
+        if self.is_windows() {
+            self.inner.run(&ps_cmd_safe(cmd))
+        } else {
+            self.inner.run(cmd)
+        }
     }
     fn run_async(&self, cmd: &str, timeout_secs: u64, poll_secs: u64) -> Result<(i32, String)> {
-        self.inner.run_async(cmd, timeout_secs, poll_secs)
+        if self.is_windows() {
+            self.inner
+                .run_async(&ps_cmd_safe(cmd), timeout_secs, poll_secs)
+        } else {
+            self.inner.run_async(cmd, timeout_secs, poll_secs)
+        }
     }
     fn write_file(&self, path: &str, content: &str) -> Result<()> {
         self.inner.write_file(path, content)
@@ -421,7 +459,15 @@ impl Ctx for MaterialCtx<'_> {
                      用 `crater build -f <蓝图> -o <闭包> --for os_image=<同族镜像>` 烤进去。"
                 );
             }
-            self.inner.run(&format!("mkdir -p {}", sh(dest)))?;
+            let mkdir_cmd = if self.is_windows() {
+                format!(
+                    "New-Item -ItemType Directory -Force -Path {} | Out-Null",
+                    ps_quote(dest)
+                )
+            } else {
+                format!("mkdir -p {}", sh(dest))
+            };
+            self.run(&mkdir_cmd)?;
             for (key, path) in files {
                 let file = key.rsplit('/').next().unwrap_or("pkg");
                 let bytes = std::fs::read(path).with_context(|| format!("读闭包里的 {file}"))?;
@@ -481,6 +527,9 @@ resources:
     fn wrap<'a>(inner: &'a FakeCtx, bp: &'a Blueprint, blobs: BlobMap) -> MaterialCtx<'a> {
         struct Borrowed<'a>(&'a FakeCtx);
         impl Ctx for Borrowed<'_> {
+            fn is_windows(&self) -> bool {
+                self.0.is_windows()
+            }
             fn probe(&self, c: &str) -> Result<(i32, String)> {
                 self.0.probe(c)
             }
@@ -728,6 +777,213 @@ resources:
             .unwrap_err()
             .to_string();
         assert!(err.contains("先 build 出闭包"), "{err}");
+    }
+
+    fn decode_ps_exec(cmd: &str) -> String {
+        const PREFIX: &str =
+            "powershell -NoProfile -NonInteractive -InputFormat None -EncodedCommand ";
+        let b64 = cmd
+            .strip_prefix(PREFIX)
+            .unwrap_or_else(|| panic!("expected ps_exec command, got: {cmd}"));
+        let val = |c: u8| -> u8 {
+            match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => panic!("invalid base64 byte: {c}"),
+            }
+        };
+        let bytes = b64.as_bytes();
+        assert_eq!(bytes.len() % 4, 0, "invalid base64 length: {b64}");
+        let mut raw = Vec::with_capacity(bytes.len() / 4 * 3);
+        for chunk in bytes.chunks(4) {
+            let a = u32::from(val(chunk[0]));
+            let b = u32::from(val(chunk[1]));
+            let c = if chunk[2] == b'=' {
+                0
+            } else {
+                u32::from(val(chunk[2]))
+            };
+            let d = if chunk[3] == b'=' {
+                0
+            } else {
+                u32::from(val(chunk[3]))
+            };
+            let n = (a << 18) | (b << 12) | (c << 6) | d;
+            raw.push((n >> 16) as u8);
+            if chunk[2] != b'=' {
+                raw.push((n >> 8) as u8);
+            }
+            if chunk[3] != b'=' {
+                raw.push(n as u8);
+            }
+        }
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+            .collect();
+        String::from_utf16(&units).unwrap()
+    }
+
+    #[test]
+    fn windows_dispatch_wraps_probe_run_and_run_async_with_ps_cmd_safe() {
+        let bp = blueprint_from_str(BP).unwrap();
+        let inner = FakeCtx::new().windows().on("-EncodedCommand ", 0, "ok");
+        let ctx = wrap(&inner, &bp, BlobMap::new());
+        let raw = "Get-Service -Name 'W32Time'";
+        ctx.probe(raw).unwrap();
+        ctx.run(raw).unwrap();
+        ctx.run_async(raw, 30, 2).unwrap();
+        // Already-wrapped command must stay idempotent (not double-encoded).
+        let already = crater_ir::os_shell::ps_exec(raw);
+        ctx.run(&already).unwrap();
+
+        let cmds: Vec<String> = inner.calls().iter().map(|c| c.text().to_string()).collect();
+        assert_eq!(cmds.len(), 4, "{cmds:?}");
+        for cmd in &cmds[..3] {
+            assert!(cmd.starts_with("powershell "), "{cmd}");
+            assert!(cmd.contains("-EncodedCommand "), "{cmd}");
+            assert!(decode_ps_exec(cmd).contains(raw), "{cmd}");
+        }
+        assert_eq!(cmds[3], already, "ps_cmd_safe must be idempotent");
+    }
+
+    #[test]
+    fn non_windows_dispatch_leaves_probe_run_and_run_async_unchanged() {
+        let bp = blueprint_from_str(BP).unwrap();
+        let inner = FakeCtx::new().on("echo hi", 0, "hi");
+        let ctx = wrap(&inner, &bp, BlobMap::new());
+        ctx.probe("echo hi").unwrap();
+        ctx.run("echo hi").unwrap();
+        ctx.run_async("echo hi", 30, 2).unwrap();
+
+        let cmds: Vec<String> = inner.calls().iter().map(|c| c.text().to_string()).collect();
+        assert_eq!(cmds, vec!["echo hi", "echo hi", "echo hi"]);
+    }
+
+    #[test]
+    fn windows_online_fetch_and_verify_match_use_powershell() {
+        let bp = blueprint_from_str(BP).unwrap();
+        let dest = r"C:\app dir\it's\app.conf";
+        let verify_wrapped = crater_ir::os_shell::ps_exec(&ps_copy_sha256_probe(dest));
+        let inner = FakeCtx::new()
+            .windows()
+            .on(
+                &verify_wrapped,
+                0,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\r\n",
+            )
+            .on("-EncodedCommand ", 0, "");
+        wrap(&inner, &bp, BlobMap::new())
+            .place_material("cfg", dest)
+            .unwrap();
+        let cmds: Vec<String> = inner.calls().iter().map(|c| c.text().to_string()).collect();
+        assert_eq!(cmds.len(), 2, "{cmds:?}");
+        let fetch = decode_ps_exec(&cmds[0]);
+        assert!(
+            fetch.contains("New-Item -ItemType Directory -Force"),
+            "{fetch}"
+        );
+        assert!(fetch.contains("curl.exe -fsSL"), "{fetch}");
+        assert!(
+            fetch.contains("Invoke-WebRequest -UseBasicParsing"),
+            "{fetch}"
+        );
+        assert!(fetch.contains(r"'C:\app dir\it''s\app.conf'"), "{fetch}");
+        assert!(!fetch.contains("mkdir -p"), "{fetch}");
+        assert!(!fetch.contains("wget -qO"), "{fetch}");
+
+        let verify = decode_ps_exec(&cmds[1]);
+        assert!(verify.contains("Get-FileHash -LiteralPath"), "{verify}");
+        assert!(
+            verify.contains("-Algorithm SHA256).Hash.ToLower()"),
+            "{verify}"
+        );
+        assert!(verify.contains(r"'C:\app dir\it''s\app.conf'"), "{verify}");
+        assert!(!verify.contains("sha256sum"), "{verify}");
+    }
+
+    #[test]
+    fn windows_verify_mismatch_removes_file_with_powershell() {
+        let bp = blueprint_from_str(BP).unwrap();
+        let dest = r"C:\app dir\it's\app.conf";
+        let verify_wrapped = crater_ir::os_shell::ps_exec(&ps_copy_sha256_probe(dest));
+        let inner = FakeCtx::new()
+            .windows()
+            .on(&verify_wrapped, 0, "deadbeef\r\n")
+            .on("-EncodedCommand ", 0, "");
+        let err = wrap(&inner, &bp, BlobMap::new())
+            .place_material("cfg", dest)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("摘要不符"), "{err}");
+        assert!(err.contains("已删除"), "{err}");
+        let decoded: Vec<String> = inner
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                crater_ir::ctx::Call::Run(cmd) => Some(decode_ps_exec(&cmd)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            decoded.iter().any(|c| c.contains(
+                r"Remove-Item -LiteralPath 'C:\app dir\it''s\app.conf' -Force -ErrorAction SilentlyContinue"
+            )),
+            "半成品必须用 PowerShell 删除:{decoded:?}"
+        );
+        assert!(
+            !decoded.iter().any(|c| c.contains("rm -f")),
+            "Windows 不应调用 POSIX rm -f:{decoded:?}"
+        );
+    }
+
+    #[test]
+    fn windows_os_package_creates_dest_dir_with_powershell() {
+        let bp = blueprint_from_str(
+            "name: t\nmaterials:\n  - name: deps\n    os_package:\n      windows: [foo]\n",
+        )
+        .unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let pkg = d.path().join("foo.msi");
+        std::fs::write(&pkg, b"msi-bytes").unwrap();
+        let mut blobs = BlobMap::new();
+        blobs.insert(
+            format!("{}deps/foo.msi", crate::closure::OS_PKG_SCHEME),
+            pkg,
+        );
+
+        let inner = FakeCtx::new().windows().on("-EncodedCommand ", 0, "");
+        let dest = r"C:\ProgramData\crater\it's pkgs";
+        wrap(&inner, &bp, blobs)
+            .place_material("deps", dest)
+            .unwrap();
+        let decoded: Vec<String> = inner
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                crater_ir::ctx::Call::Run(cmd) => Some(decode_ps_exec(&cmd)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            decoded.iter().any(|c| c.contains(
+                r"New-Item -ItemType Directory -Force -Path 'C:\ProgramData\crater\it''s pkgs'"
+            )),
+            "{decoded:?}"
+        );
+        assert!(
+            !decoded.iter().any(|c| c.contains("mkdir -p")),
+            "Windows 不应调用 POSIX mkdir -p:{decoded:?}"
+        );
+        assert_eq!(
+            inner.written_file(&format!("{dest}/foo.msi")).as_deref(),
+            Some("msi-bytes")
+        );
     }
 }
 
