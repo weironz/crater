@@ -32,7 +32,7 @@ repository = "https://github.com/weironz/crater"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 anyhow = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "fs", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "fs", "time", "sync", "signal"] }
 async-trait = "0.1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
@@ -49,6 +49,12 @@ turso = { version = "0.6.1", default-features = false, features = ["pure-rust-cr
 tar = "0.4"                # bundle packing (tar layer)
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }  # pure-Rust gzip, no C toolchain
 sha2 = "0.10"             # checksum verification
+sha2_11 = { package = "sha2", version = "0.11" } # digest 0.11 backend for pbkdf2 0.13
+aes-gcm = "0.11"          # pure-Rust AES-256-GCM (vault)
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] } # pure-Rust KDF (vault)
+ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] } # pure-Rust signing
+getrandom = "0.4"         # CSPRNG for vault/signing
+zeroize = "1"             # wipe derived keys/plaintexts
 
 # --- Deferred deps (uncomment as each feature lands) ---
 # indicatif = "0.17"        # progress bars

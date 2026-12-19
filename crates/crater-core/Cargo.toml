@@ -5,11 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["ssh", "oci", "http", "state-turso"]
+default = ["ssh", "oci", "http", "state-turso", "vault", "signing"]
 ssh = ["dep:russh", "dep:russh-sftp"]
 oci = ["dep:oci-client", "dep:rustls"]
 http = ["dep:reqwest", "dep:rustls"]
 state-turso = ["dep:turso"]
+vault = ["dep:aes-gcm", "dep:pbkdf2", "dep:sha2_11", "dep:getrandom", "dep:zeroize"]
+signing = ["dep:ed25519-dalek", "dep:getrandom", "dep:zeroize"]
 
 [dependencies]
 serde.workspace = true
@@ -27,6 +29,12 @@ reqwest = { workspace = true, optional = true }
 tar.workspace = true
 flate2.workspace = true
 sha2.workspace = true
+sha2_11 = { workspace = true, optional = true }
+aes-gcm = { workspace = true, optional = true }
+pbkdf2 = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 oci-client = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 turso = { workspace = true, optional = true }

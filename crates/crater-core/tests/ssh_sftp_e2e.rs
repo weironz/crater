@@ -26,7 +26,7 @@ use tokio::net::TcpListener;
 
 use crater_core::bundle::sha256_file;
 use crater_core::executor::{
-    BecomeConfig, Executor, HostKeyPolicy, OutputStream, SshAuth, SshExecutor, SshOptions,
+    BecomeConfig, Executor, HostKeyPolicy, OutputStream, SshAuth, SshExecutor, SshJump, SshOptions,
 };
 
 // ---------------------------------------------------------------------------
@@ -274,6 +274,28 @@ impl server::Handler for MockClientHandler {
         Ok(())
     }
 
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let addr = format!("{host_to_connect}:{port_to_connect}");
+        let Ok(mut upstream) = tokio::net::TcpStream::connect(&addr).await else {
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut downstream = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+        });
+        Ok(())
+    }
+
     async fn subsystem_request(
         &mut self,
         channel_id: ChannelId,
@@ -345,6 +367,11 @@ impl server::Handler for MockClientHandler {
             session.data(channel, b"p 2\r\n".to_vec())?;
             session.extended_data(channel, 1, b"partial-tail".to_vec())?;
             return finish_exec(session, channel, 0, b"", b"");
+        }
+
+        // 4b. Slow command for `command_timeout` verification.
+        if cmd == "slow-exec" {
+            return Ok(());
         }
 
         // 5. Trivial filesystem helpers (`mkdir -p`, `chmod`, `rm -rf`).
@@ -793,4 +820,72 @@ async fn run_streaming_emits_real_time_stdout_stderr_and_redacts_become_secret()
         assert!(!line.contains("s3cret-sudo-pw"));
         assert!(!line.contains("CRATER_SUDO_PROMPT_"));
     }
+}
+
+#[tokio::test]
+async fn proxy_jump_tunnels_ssh_exec_through_bastion_server() {
+    let jump_srv = start_mock_server().await;
+    let target_srv = start_mock_server().await;
+    let jump_fp = jump_srv.pub_key.fingerprint(HashAlg::Sha256).to_string();
+    let target_fp = target_srv.pub_key.fingerprint(HashAlg::Sha256).to_string();
+
+    let auth = SshAuth::Password("test-ssh-pw".into());
+    let opts = SshOptions {
+        host_key: HostKeyPolicy::custom(move |_, _, fp| {
+            anyhow::ensure!(fp == target_fp, "target key mismatch");
+            Ok(())
+        }),
+        proxy_jump: vec![SshJump {
+            host: "127.0.0.1".into(),
+            port: jump_srv.port,
+            user: "ubuntu".into(),
+            auth: auth.clone(),
+            host_key: HostKeyPolicy::custom(move |_, _, fp| {
+                anyhow::ensure!(fp == jump_fp, "jump key mismatch");
+                Ok(())
+            }),
+        }],
+        connect_timeout: Some(Duration::from_secs(10)),
+        ..Default::default()
+    };
+
+    let exec =
+        SshExecutor::connect_with_options("127.0.0.1", target_srv.port, "ubuntu", &auth, opts)
+            .await
+            .expect("proxyjump connect must succeed");
+    let out = exec.run("hostname").await.unwrap();
+    assert!(out.ok());
+    assert_eq!(out.stdout, "ok\n");
+    assert!(
+        target_srv
+            .exec_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "hostname"),
+        "target server must receive the tunneled exec command"
+    );
+}
+
+#[tokio::test]
+async fn command_timeout_aborts_slow_exec() {
+    let srv = start_mock_server().await;
+    let target_fp = srv.pub_key.fingerprint(HashAlg::Sha256).to_string();
+    let auth = SshAuth::Password("test-ssh-pw".into());
+    let opts = SshOptions {
+        host_key: HostKeyPolicy::custom(move |_, _, fp| {
+            anyhow::ensure!(fp == target_fp, "key mismatch");
+            Ok(())
+        }),
+        command_timeout: Some(Duration::from_millis(200)),
+        ..Default::default()
+    };
+    let exec = SshExecutor::connect_with_options("127.0.0.1", srv.port, "ubuntu", &auth, opts)
+        .await
+        .unwrap();
+    let err = exec
+        .run("slow-exec")
+        .await
+        .expect_err("slow-exec must hit command_timeout");
+    assert!(err.to_string().contains("超时"), "unexpected error: {err}");
 }

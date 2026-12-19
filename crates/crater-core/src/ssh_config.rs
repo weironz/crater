@@ -4,19 +4,92 @@
 //! CI/automation while preserving crater's "fail loudly instead of silently
 //! degrading" rule:
 //! - Supports `Host` pattern blocks (glob `*`/`?` and `!` negation, first-match-wins),
-//!   `HostName`, `User`, `Port`, `IdentityFile`, `UserKnownHostsFile`,
+//!   `Include` (relative/glob with cycle detection), `ProxyJump` (single or chained hops),
+//!   `ConnectTimeout`, `HostName`, `User`, `Port`, `IdentityFile`, `UserKnownHostsFile`,
 //!   `StrictHostKeyChecking`, `ServerAliveInterval`, `ServerAliveCountMax`,
 //!   `PasswordAuthentication`, `PubkeyAuthentication`, and benign non-interactive
-//!   directives (`IdentitiesOnly`, `BatchMode`, `ConnectTimeout`, etc.).
+//!   directives (`IdentitiesOnly`, `BatchMode`, etc.).
 //! - Strips UTF-8 BOM (`\u{feff}`) automatically for Windows compatibility.
-//! - Refuses unsupported transport/control directives (`ProxyJump`, `ProxyCommand`,
-//!   `Match`, `Include`, forwarding, certificates, control sockets, unknown keys)
-//!   with explicit boundary errors instead of silently bypassing them.
+//! - Refuses unsupported transport/control directives (`ProxyCommand`, `Match`,
+//!   forwarding, certificates, control sockets, unknown keys) with explicit boundary errors.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::spec::strip_utf8_bom;
+
+const MAX_INCLUDE_DEPTH: usize = 8;
+
+/// A single jump hop parsed from OpenSSH `ProxyJump` (`[user@]host[:port]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpHop {
+    pub user: Option<String>,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl JumpHop {
+    /// Parse a single jump hop (`host`, `host:port`, `user@host`, `user@host:port`,
+    /// `[::1]:2222`, or `user@[::1]:2222`).
+    pub fn parse(spec: &str) -> crate::Result<Self> {
+        let raw = spec.trim();
+        if raw.is_empty() {
+            anyhow::bail!("ProxyJump 跳板地址不能为空");
+        }
+        let (user, rest) = match raw.split_once('@') {
+            Some((u, r)) => {
+                if u.is_empty() {
+                    anyhow::bail!("ProxyJump 跳板 `{raw}` 的用户名为空");
+                }
+                (Some(u.to_string()), r)
+            }
+            None => (None, raw),
+        };
+        let (host, port) = if let Some(after_open) = rest.strip_prefix('[') {
+            let Some((ipv6, tail)) = after_open.split_once(']') else {
+                anyhow::bail!("ProxyJump 跳板 `{raw}` 缺少右括号 `]`");
+            };
+            let port = if tail.is_empty() {
+                None
+            } else if let Some(p_str) = tail.strip_prefix(':') {
+                let p: u16 = p_str
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("ProxyJump 跳板 `{raw}` 端口无效: `{p_str}`"))?;
+                if p == 0 {
+                    anyhow::bail!("ProxyJump 跳板 `{raw}` 端口不能为 0");
+                }
+                Some(p)
+            } else {
+                anyhow::bail!("ProxyJump 跳板 `{raw}` 语法无效");
+            };
+            (ipv6.to_string(), port)
+        } else if let Some((h, p_str)) = rest.rsplit_once(':') {
+            let p: u16 = p_str
+                .parse()
+                .map_err(|_| anyhow::anyhow!("ProxyJump 跳板 `{raw}` 端口无效: `{p_str}`"))?;
+            if p == 0 {
+                anyhow::bail!("ProxyJump 跳板 `{raw}` 端口不能为 0");
+            }
+            (h.to_string(), Some(p))
+        } else {
+            (rest.to_string(), None)
+        };
+        if host.is_empty() {
+            anyhow::bail!("ProxyJump 跳板 `{raw}` 的主机名为空");
+        }
+        Ok(Self { user, host, port })
+    }
+
+    /// Parse a comma-separated `ProxyJump` chain (`none` yields an empty `Vec`).
+    pub fn parse_chain(spec: &str) -> crate::Result<Vec<Self>> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() || is_none_keyword(trimmed) {
+            return Ok(Vec::new());
+        }
+        trimmed.split(',').map(Self::parse).collect()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrictHostKeySetting {
@@ -36,6 +109,8 @@ pub struct ResolvedSshConfig {
     pub strict_host_key: Option<StrictHostKeySetting>,
     pub server_alive_interval: Option<Option<Duration>>,
     pub server_alive_count_max: Option<usize>,
+    pub connect_timeout: Option<Duration>,
+    pub proxy_jump: Vec<JumpHop>,
     pub password_auth: Option<bool>,
     pub pubkey_auth: Option<bool>,
 }
@@ -65,6 +140,7 @@ impl ResolvedSshConfig {
 #[derive(Debug, Clone)]
 pub struct SshConfig {
     source: String,
+    base_dir: Option<PathBuf>,
     lines: Vec<String>,
 }
 
@@ -72,36 +148,125 @@ impl SshConfig {
     pub fn from_file(path: &Path) -> crate::Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("读 ssh_config {} 失败: {e}", path.display()))?;
-        Ok(Self::from_str_with_source(
-            &text,
-            path.display().to_string(),
-        ))
+        Ok(Self {
+            source: path.display().to_string(),
+            base_dir: path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf),
+            lines: strip_utf8_bom(&text).lines().map(str::to_string).collect(),
+        })
     }
 
     pub fn parse(text: &str) -> Self {
-        Self::from_str_with_source(text, "<ssh_config>".to_string())
-    }
-
-    fn from_str_with_source(text: &str, source: String) -> Self {
-        let clean = strip_utf8_bom(text);
-        let lines = clean.lines().map(str::to_string).collect();
-        Self { source, lines }
+        Self {
+            source: "<ssh_config>".to_string(),
+            base_dir: None,
+            lines: strip_utf8_bom(text).lines().map(str::to_string).collect(),
+        }
     }
 
     /// Resolve OpenSSH config options for `target_host` using OpenSSH
-    /// first-match-wins semantics.
+    /// first-match-wins semantics (including `Include` with cycle detection).
     pub fn resolve(
         &self,
         target_host: &str,
         home_dir: Option<&Path>,
     ) -> crate::Result<ResolvedSshConfig> {
         let mut out = ResolvedSshConfig::default();
-        let mut active = true; // Global entries before the first `Host` apply to all hosts.
         let mut global_kh: Vec<PathBuf> = Vec::new();
         let mut raw_identity_files: Vec<String> = Vec::new();
         let mut raw_user_kh: Vec<String> = Vec::new();
         let mut raw_global_kh: Vec<String> = Vec::new();
+        let mut proxy_jump_set = false;
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+        if self.base_dir.is_some() {
+            let p = Path::new(&self.source);
+            if p.is_file() {
+                if let Ok(canon) = std::fs::canonicalize(p) {
+                    visited.insert(canon);
+                }
+            }
+        }
 
+        let mut active = true;
+        self.resolve_into(
+            target_host,
+            home_dir,
+            &mut active,
+            &mut out,
+            &mut proxy_jump_set,
+            &mut raw_identity_files,
+            &mut raw_user_kh,
+            &mut raw_global_kh,
+            &mut visited,
+            0,
+        )?;
+
+        let effective_host = out.hostname.as_deref().unwrap_or(target_host);
+        let effective_user = out.user.as_deref().unwrap_or("root");
+        let effective_port = out.port.unwrap_or(22);
+
+        out.identity_files = raw_identity_files
+            .into_iter()
+            .map(|p| {
+                expand_ssh_path(
+                    &p,
+                    effective_host,
+                    target_host,
+                    effective_user,
+                    effective_port,
+                    home_dir,
+                )
+            })
+            .collect();
+        out.user_known_hosts_files = raw_user_kh
+            .into_iter()
+            .map(|p| {
+                expand_ssh_path(
+                    &p,
+                    effective_host,
+                    target_host,
+                    effective_user,
+                    effective_port,
+                    home_dir,
+                )
+            })
+            .collect();
+        global_kh.extend(raw_global_kh.into_iter().map(|p| {
+            expand_ssh_path(
+                &p,
+                effective_host,
+                target_host,
+                effective_user,
+                effective_port,
+                home_dir,
+            )
+        }));
+        if out.user_known_hosts_files.is_empty()
+            && !out.known_hosts_disabled
+            && !global_kh.is_empty()
+        {
+            out.user_known_hosts_files = global_kh;
+        }
+
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_into(
+        &self,
+        target_host: &str,
+        home_dir: Option<&Path>,
+        active: &mut bool,
+        out: &mut ResolvedSshConfig,
+        proxy_jump_set: &mut bool,
+        raw_identity_files: &mut Vec<String>,
+        raw_user_kh: &mut Vec<String>,
+        raw_global_kh: &mut Vec<String>,
+        visited: &mut HashSet<PathBuf>,
+        depth: usize,
+    ) -> crate::Result<()> {
         for (idx, raw_line) in self.lines.iter().enumerate() {
             let line_no = idx + 1;
             let trimmed = raw_line.trim();
@@ -113,12 +278,56 @@ impl SshConfig {
             };
             let key = key_raw.to_ascii_lowercase();
 
-            if key == "match" || key == "include" {
+            if key == "match" {
                 anyhow::bail!(
                     "{} 第 {line_no} 行使用了暂不支持的 `{key_raw}` 指令\
-                     （crater 当前仅支持显式 `Host` 块直连配置，暂不支持 `Match` / `Include`）",
+                     （crater 当前仅支持显式 `Host` 块与 `Include`）",
                     self.source
                 );
+            }
+
+            if key == "include" {
+                if depth >= MAX_INCLUDE_DEPTH {
+                    anyhow::bail!(
+                        "{} 第 {line_no} 行 `Include` 嵌套超过最大深度 ({MAX_INCLUDE_DEPTH})",
+                        self.source
+                    );
+                }
+                let args = tokenize_args(rest).map_err(|e| {
+                    anyhow::anyhow!("{} 第 {line_no} 行解析 `Include` 失败: {e}", self.source)
+                })?;
+                if args.is_empty() {
+                    anyhow::bail!("{} 第 {line_no} 行 `Include` 缺少路径", self.source);
+                }
+                let base = self.base_dir.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{} 第 {line_no} 行 `Include` 需要通过 `SshConfig::from_file` 加载配置文件",
+                        self.source
+                    )
+                })?;
+                for pat in args {
+                    for inc_path in expand_include_pattern(&pat, base, home_dir) {
+                        let canon =
+                            std::fs::canonicalize(&inc_path).unwrap_or_else(|_| inc_path.clone());
+                        if !visited.insert(canon.clone()) {
+                            continue;
+                        }
+                        let inc_cfg = SshConfig::from_file(&inc_path)?;
+                        inc_cfg.resolve_into(
+                            target_host,
+                            home_dir,
+                            active,
+                            out,
+                            proxy_jump_set,
+                            raw_identity_files,
+                            raw_user_kh,
+                            raw_global_kh,
+                            visited,
+                            depth + 1,
+                        )?;
+                    }
+                }
+                continue;
             }
 
             if key == "host" {
@@ -128,19 +337,19 @@ impl SshConfig {
                 if patterns.is_empty() {
                     anyhow::bail!("{} 第 {line_no} 行 `Host` 缺少匹配模式", self.source);
                 }
-                active = host_patterns_match(target_host, &patterns);
+                *active = host_patterns_match(target_host, &patterns);
                 continue;
             }
 
-            if !active {
+            if !*active {
                 continue;
             }
 
             if is_hard_unsupported_directive(&key) {
                 anyhow::bail!(
                     "{} 第 {line_no} 行在匹配主机 `{target_host}` 的配置中包含暂不支持的指令 `{key_raw}`：\
-                     crater 基于 russh 直连 TCP，暂不支持跳板机（ProxyJump/ProxyCommand）、端口转发、\
-                     证书认证或 ControlMaster 会话复用；请先建立隧道或改用直连参数 \
+                     crater 基于 russh 直连/ProxyJump 隧道，暂不支持 ProxyCommand、端口转发、\
+                     证书认证或 ControlMaster 会话复用；请改用 `ProxyJump` 或直连参数 \
                      `--host`/`--user`/`--port`/`--key`/`--known-hosts`。",
                     self.source
                 );
@@ -177,6 +386,30 @@ impl SshConfig {
                             anyhow::bail!("{} 第 {line_no} 行端口不能为 0", self.source);
                         }
                         out.port = Some(p);
+                    }
+                }
+                "proxyjump" => {
+                    if !*proxy_jump_set {
+                        out.proxy_jump = JumpHop::parse_chain(first_val).map_err(|e| {
+                            anyhow::anyhow!(
+                                "{} 第 {line_no} 行解析 `ProxyJump` 失败: {e}",
+                                self.source
+                            )
+                        })?;
+                        *proxy_jump_set = true;
+                    }
+                }
+                "connecttimeout" => {
+                    if out.connect_timeout.is_none() {
+                        let secs: u64 = first_val.parse().map_err(|_| {
+                            anyhow::anyhow!(
+                                "{} 第 {line_no} 行无效 ConnectTimeout `{first_val}`",
+                                self.source
+                            )
+                        })?;
+                        if secs > 0 {
+                            out.connect_timeout = Some(Duration::from_secs(secs));
+                        }
                     }
                 }
                 "identityfile" => {
@@ -274,56 +507,58 @@ impl SshConfig {
                 }
             }
         }
-
-        let effective_host = out.hostname.as_deref().unwrap_or(target_host);
-        let effective_user = out.user.as_deref().unwrap_or("root");
-        let effective_port = out.port.unwrap_or(22);
-
-        out.identity_files = raw_identity_files
-            .into_iter()
-            .map(|p| {
-                expand_ssh_path(
-                    &p,
-                    effective_host,
-                    target_host,
-                    effective_user,
-                    effective_port,
-                    home_dir,
-                )
-            })
-            .collect();
-        out.user_known_hosts_files = raw_user_kh
-            .into_iter()
-            .map(|p| {
-                expand_ssh_path(
-                    &p,
-                    effective_host,
-                    target_host,
-                    effective_user,
-                    effective_port,
-                    home_dir,
-                )
-            })
-            .collect();
-        global_kh.extend(raw_global_kh.into_iter().map(|p| {
-            expand_ssh_path(
-                &p,
-                effective_host,
-                target_host,
-                effective_user,
-                effective_port,
-                home_dir,
-            )
-        }));
-        if out.user_known_hosts_files.is_empty()
-            && !out.known_hosts_disabled
-            && !global_kh.is_empty()
-        {
-            out.user_known_hosts_files = global_kh;
-        }
-
-        Ok(out)
+        Ok(())
     }
+}
+
+fn expand_include_pattern(raw: &str, base_dir: &Path, home_dir: Option<&Path>) -> Vec<PathBuf> {
+    let expanded = if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        match home_dir {
+            Some(h) => h.join(rest),
+            None => PathBuf::from(raw),
+        }
+    } else {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            base_dir.join(p)
+        }
+    };
+
+    let s = expanded.to_string_lossy();
+    if !s.contains('*') && !s.contains('?') {
+        return if expanded.is_file() {
+            vec![expanded]
+        } else {
+            Vec::new()
+        };
+    }
+
+    let Some(parent) = expanded.parent() else {
+        return Vec::new();
+    };
+    let Some(file_pat) = expanded
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+    else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut matches: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .map(|n| glob_match(&file_pat, &n.to_string_lossy()))
+                    .unwrap_or(false)
+        })
+        .collect();
+    matches.sort();
+    matches
 }
 
 fn is_none_keyword(v: &str) -> bool {
@@ -345,8 +580,7 @@ fn parse_yes_no(v: &str, source: &str, line_no: usize, key: &str) -> crate::Resu
 fn is_hard_unsupported_directive(key: &str) -> bool {
     matches!(
         key,
-        "proxyjump"
-            | "proxycommand"
+        "proxycommand"
             | "proxyusefdpass"
             | "localcommand"
             | "remotecommand"
@@ -373,7 +607,6 @@ fn is_benign_directive(key: &str) -> bool {
         key,
         "identitiesonly"
             | "batchmode"
-            | "connecttimeout"
             | "connectionattempts"
             | "tcpkeepalive"
             | "checkhostip"
@@ -612,10 +845,11 @@ Host *\r\n\
     }
 
     #[test]
-    fn negated_pattern_excludes_host_and_ignores_unrelated_proxyjump() {
+    fn negated_pattern_excludes_host_and_parses_proxyjump_chain() {
         let cfg_text = r#"
 Host bastion-only
-  ProxyJump hop1
+  ProxyJump ops@hop1:2222,hop2
+  ConnectTimeout 7
 
 Host *.internal !db.internal
   HostName %h
@@ -628,21 +862,56 @@ Host *
 
         let web = cfg.resolve("web.internal", None).unwrap();
         assert_eq!(web.user.as_deref(), Some("deploy"));
+        assert!(web.proxy_jump.is_empty());
 
         let db = cfg.resolve("db.internal", None).unwrap();
         assert_eq!(db.user.as_deref(), Some("fallback"));
 
-        let err = cfg.resolve("bastion-only", None).unwrap_err().to_string();
-        assert!(err.contains("ProxyJump"), "{err}");
-        assert!(err.contains("第 3 行"), "{err}");
+        let hop = cfg.resolve("bastion-only", None).unwrap();
+        assert_eq!(hop.connect_timeout, Some(Duration::from_secs(7)));
+        assert_eq!(
+            hop.proxy_jump,
+            vec![
+                JumpHop {
+                    user: Some("ops".into()),
+                    host: "hop1".into(),
+                    port: Some(2222),
+                },
+                JumpHop {
+                    user: None,
+                    host: "hop2".into(),
+                    port: None,
+                },
+            ]
+        );
     }
 
     #[test]
-    fn refuses_proxycommand_match_and_include_loudly() {
+    fn include_resolves_glob_and_stops_cycles() {
+        let d = tempfile::tempdir().unwrap();
+        let conf_d = d.path().join("conf.d");
+        std::fs::create_dir_all(&conf_d).unwrap();
+        let root_cfg = d.path().join("config");
+        std::fs::write(&root_cfg, "Include conf.d/*.conf\nHost *\n  Port 2200\n").unwrap();
+        std::fs::write(
+            conf_d.join("10-app.conf"),
+            "Include ../config\nHost app\n  HostName 10.1.2.3\n  User alice\n",
+        )
+        .unwrap();
+
+        let cfg = SshConfig::from_file(&root_cfg).unwrap();
+        let r = cfg.resolve("app", None).unwrap();
+        assert_eq!(r.hostname.as_deref(), Some("10.1.2.3"));
+        assert_eq!(r.user.as_deref(), Some("alice"));
+        assert_eq!(r.port, Some(2200));
+    }
+
+    #[test]
+    fn refuses_proxycommand_match_and_inline_include_loudly() {
         for (snippet, expected) in [
             ("Host a\n  ProxyCommand ssh -W %h:%p jump\n", "ProxyCommand"),
             ("Match host a\n  User ubuntu\n", "Match"),
-            ("Include conf.d/*.conf\n", "Include"),
+            ("Include conf.d/*.conf\n", "from_file"),
             ("Host a\n  StrictHostKeyChecking ask\n", "ask"),
         ] {
             let cfg = SshConfig::parse(snippet);

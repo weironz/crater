@@ -26,8 +26,12 @@ pub mod arch;
 pub mod bundle;
 pub mod dag;
 pub mod diagnose;
+pub mod diff;
 pub mod executor;
 pub mod os;
+pub mod secret;
+#[cfg(feature = "signing")]
+pub mod signing;
 #[cfg(feature = "http")]
 pub mod source;
 pub mod spec;
@@ -36,6 +40,8 @@ pub mod ssh_config;
 pub mod state;
 #[cfg(feature = "oci")]
 pub mod store;
+#[cfg(feature = "vault")]
+pub mod vault;
 pub mod zip;
 
 /// Crate-wide result type.

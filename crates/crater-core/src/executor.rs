@@ -795,8 +795,9 @@ mod ssh {
         }
     }
 
-    /// SSH authentication method. Password or a private-key file (with optional
-    /// passphrase) — the latter is the norm for fleets that disable password auth.
+    /// SSH authentication method: password, private-key file (with optional
+    /// passphrase), or OS SSH agent (`SSH_AUTH_SOCK` on Unix; OpenSSH named pipe
+    /// / Pageant on Windows).
     #[derive(Clone)]
     pub enum SshAuth {
         Password(String),
@@ -804,6 +805,7 @@ mod ssh {
             path: PathBuf,
             passphrase: Option<String>,
         },
+        Agent,
     }
 
     impl fmt::Debug for SshAuth {
@@ -815,7 +817,57 @@ mod ssh {
                     .field("path", path)
                     .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
                     .finish(),
+                SshAuth::Agent => f.write_str("SshAuth::Agent"),
             }
+        }
+    }
+
+    /// A single jump/bastion hop for native pure-Rust `ProxyJump` tunneling.
+    #[derive(Debug, Clone)]
+    pub struct SshJump {
+        pub host: String,
+        pub port: u16,
+        pub user: String,
+        pub auth: SshAuth,
+        pub host_key: HostKeyPolicy,
+    }
+
+    /// Exponential backoff retry policy for transient SSH connection failures.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct RetryPolicy {
+        pub max_retries: usize,
+        pub initial_delay: Duration,
+        pub max_delay: Duration,
+    }
+
+    impl Default for RetryPolicy {
+        fn default() -> Self {
+            Self {
+                max_retries: 0,
+                initial_delay: Duration::from_millis(500),
+                max_delay: Duration::from_secs(10),
+            }
+        }
+    }
+
+    impl RetryPolicy {
+        pub fn exponential(
+            max_retries: usize,
+            initial_delay: Duration,
+            max_delay: Duration,
+        ) -> Self {
+            Self {
+                max_retries,
+                initial_delay,
+                max_delay,
+            }
+        }
+
+        pub fn delay_for(&self, attempt: usize) -> Duration {
+            let factor = 1u32.checked_shl(attempt.min(16) as u32).unwrap_or(u32::MAX);
+            self.initial_delay
+                .saturating_mul(factor)
+                .min(self.max_delay)
         }
     }
 
@@ -828,6 +880,14 @@ mod ssh {
         pub keepalive_interval: Option<Duration>,
         /// Max unacknowledged keepalive probes before disconnecting.
         pub keepalive_max: usize,
+        /// Optional ordered `ProxyJump` chain (`hop1`, `hop2`, ... -> target).
+        pub proxy_jump: Vec<SshJump>,
+        /// Optional TCP + SSH handshake timeout per connection attempt.
+        pub connect_timeout: Option<Duration>,
+        /// Optional wall-clock timeout per remote command execution.
+        pub command_timeout: Option<Duration>,
+        /// Optional retry policy for transient connection errors.
+        pub connect_retries: RetryPolicy,
     }
 
     impl Default for SshOptions {
@@ -846,6 +906,10 @@ mod ssh {
                 become_cfg: None,
                 keepalive_interval,
                 keepalive_max: DEFAULT_KEEPALIVE_MAX,
+                proxy_jump: Vec::new(),
+                connect_timeout: None,
+                command_timeout: None,
+                connect_retries: RetryPolicy::default(),
             }
         }
     }
@@ -891,9 +955,15 @@ mod ssh {
         options: SshOptions,
     }
 
+    struct SshSession {
+        handle: client::Handle<ClientHandler>,
+        /// Keeps upstream `ProxyJump` handles alive for the target stream lifetime.
+        _jumps: Vec<client::Handle<ClientHandler>>,
+    }
+
     /// Agentless executor: drives a remote target over SSH/SFTP.
     pub struct SshExecutor {
-        handle: RwLock<client::Handle<ClientHandler>>,
+        session: RwLock<SshSession>,
         endpoint: SshEndpoint,
         label: String,
     }
@@ -971,49 +1041,28 @@ mod ssh {
                 auth: auth.clone(),
                 options,
             };
-            let handle = Self::dial(&endpoint).await?;
+            let session = Self::dial(&endpoint).await?;
             Ok(Self {
-                handle: RwLock::new(handle),
+                session: RwLock::new(session),
                 endpoint,
                 label: format!("{user}@{host}:{port}"),
             })
         }
 
-        async fn dial(ep: &SshEndpoint) -> crate::Result<client::Handle<ClientHandler>> {
-            let config = Arc::new(client::Config {
-                keepalive_interval: ep.options.keepalive_interval,
-                keepalive_max: ep.options.keepalive_max,
-                ..client::Config::default()
-            });
-            let rejection_reason = Arc::new(std::sync::Mutex::new(None));
-            let handler = ClientHandler {
-                host: ep.host.clone(),
-                port: ep.port,
-                policy: ep.options.host_key.clone(),
-                rejection_reason: Arc::clone(&rejection_reason),
-            };
-            let mut handle = client::connect(config, (ep.host.as_str(), ep.port), handler)
-                .await
-                .map_err(|e| {
-                    if let Some(reason) = rejection_reason.lock().unwrap().take() {
-                        anyhow::anyhow!("ssh connect {}:{} failed: {reason}", ep.host, ep.port)
-                    } else {
-                        anyhow::anyhow!("ssh connect {}:{} failed: {e}", ep.host, ep.port)
-                    }
-                })?;
-            let auth_res = match &ep.auth {
+        async fn authenticate_handle(
+            handle: &mut client::Handle<ClientHandler>,
+            host: &str,
+            user: &str,
+            auth: &SshAuth,
+        ) -> crate::Result<()> {
+            let auth_res = match auth {
                 SshAuth::Password(pw) => {
-                    handle
-                        .authenticate_password(&ep.user, pw)
-                        .await
-                        .map_err(|e| {
-                            anyhow::anyhow!(
-                                "ssh auth error for {}@{}: {}",
-                                ep.user,
-                                ep.host,
-                                redact_secret(&e.to_string(), pw)
-                            )
-                        })?
+                    handle.authenticate_password(user, pw).await.map_err(|e| {
+                        anyhow::anyhow!(
+                            "ssh auth error for {user}@{host}: {}",
+                            redact_secret(&e.to_string(), pw)
+                        )
+                    })?
                 }
                 SshAuth::Key { path, passphrase } => {
                     let key = russh::keys::load_secret_key(path, passphrase.as_deref())
@@ -1030,27 +1079,317 @@ mod ssh {
                     };
                     let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
                     handle
-                        .authenticate_publickey(&ep.user, key_with_alg)
+                        .authenticate_publickey(user, key_with_alg)
                         .await
-                        .map_err(|e| {
-                            anyhow::anyhow!("ssh key auth error for {}@{}: {e}", ep.user, ep.host)
-                        })?
+                        .map_err(|e| anyhow::anyhow!("ssh key auth error for {user}@{host}: {e}"))?
+                }
+                SshAuth::Agent => {
+                    return Self::authenticate_via_agent(handle, host, user).await;
                 }
             };
             if !auth_res.success() {
-                anyhow::bail!(
-                    "ssh authentication failed for {}@{} (check password/key)",
-                    ep.user,
-                    ep.host
-                );
+                anyhow::bail!("ssh authentication failed for {user}@{host} (check password/key)");
             }
-            Ok(handle)
+            Ok(())
+        }
+
+        async fn authenticate_via_agent(
+            handle: &mut client::Handle<ClientHandler>,
+            host: &str,
+            user: &str,
+        ) -> crate::Result<()> {
+            struct AgentSigner<S: russh::keys::agent::client::AgentStream>(
+                russh::keys::agent::client::AgentClient<S>,
+            );
+
+            #[derive(Debug)]
+            struct AgentSignErr(String);
+
+            impl fmt::Display for AgentSignErr {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str(&self.0)
+                }
+            }
+
+            impl std::error::Error for AgentSignErr {}
+
+            impl From<russh::SendError> for AgentSignErr {
+                fn from(e: russh::SendError) -> Self {
+                    Self(e.to_string())
+                }
+            }
+
+            impl<S> russh::Signer for AgentSigner<S>
+            where
+                S: russh::keys::agent::client::AgentStream + Send + Unpin,
+            {
+                type Error = AgentSignErr;
+
+                async fn auth_sign(
+                    &mut self,
+                    key: &russh::keys::agent::AgentIdentity,
+                    hash_alg: Option<HashAlg>,
+                    to_sign: Vec<u8>,
+                ) -> Result<Vec<u8>, Self::Error> {
+                    self.0
+                        .sign_request(key, hash_alg, to_sign)
+                        .await
+                        .map_err(|e| AgentSignErr(e.to_string()))
+                }
+            }
+
+            async fn try_identities<S>(
+                handle: &mut client::Handle<ClientHandler>,
+                user: &str,
+                mut client: russh::keys::agent::client::AgentClient<S>,
+            ) -> crate::Result<bool>
+            where
+                S: russh::keys::agent::client::AgentStream + Send + Unpin,
+            {
+                let identities = client
+                    .request_identities()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("ssh-agent list identities failed: {e}"))?;
+                let mut signer = AgentSigner(client);
+                for id in identities {
+                    let is_rsa = id.public_key().algorithm().is_rsa();
+                    let hash_alg = if is_rsa {
+                        handle
+                            .best_supported_rsa_hash()
+                            .await
+                            .ok()
+                            .flatten()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let res = match id {
+                        russh::keys::agent::AgentIdentity::PublicKey { key, .. } => {
+                            handle
+                                .authenticate_publickey_with(user, key, hash_alg, &mut signer)
+                                .await?
+                        }
+                        russh::keys::agent::AgentIdentity::Certificate { certificate, .. } => {
+                            handle
+                                .authenticate_certificate_with(
+                                    user,
+                                    certificate,
+                                    hash_alg,
+                                    &mut signer,
+                                )
+                                .await?
+                        }
+                    };
+                    if res.success() {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+
+            #[cfg(unix)]
+            let authed = {
+                let client = russh::keys::agent::client::AgentClient::connect_env()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("connect SSH agent (SSH_AUTH_SOCK): {e}"))?;
+                try_identities(handle, user, client).await?
+            };
+
+            #[cfg(windows)]
+            let authed = {
+                match russh::keys::agent::client::AgentClient::connect_named_pipe(
+                    r"\\.\pipe\openssh-ssh-agent",
+                )
+                .await
+                {
+                    Ok(client) => try_identities(handle, user, client).await?,
+                    Err(pipe_err) => {
+                        let client = russh::keys::agent::client::AgentClient::connect_pageant()
+                            .await
+                            .map_err(|p_err| {
+                                anyhow::anyhow!(
+                                    "connect SSH agent failed (openssh pipe: {pipe_err}; pageant: {p_err})"
+                                )
+                            })?;
+                        try_identities(handle, user, client).await?
+                    }
+                }
+            };
+
+            #[cfg(not(any(unix, windows)))]
+            let authed = {
+                let _ = (handle, user);
+                anyhow::bail!("SSH agent authentication is not supported on this platform");
+            };
+
+            if !authed {
+                anyhow::bail!("ssh-agent authentication failed for {user}@{host}");
+            }
+            Ok(())
+        }
+
+        async fn dial_once(ep: &SshEndpoint) -> crate::Result<SshSession> {
+            let make_config = || {
+                Arc::new(client::Config {
+                    keepalive_interval: ep.options.keepalive_interval,
+                    keepalive_max: ep.options.keepalive_max,
+                    ..client::Config::default()
+                })
+            };
+
+            async fn connect_tcp_handle(
+                config: Arc<client::Config>,
+                host: &str,
+                port: u16,
+                policy: &HostKeyPolicy,
+            ) -> crate::Result<client::Handle<ClientHandler>> {
+                policy.validate_before_connect()?;
+                let rejection_reason = Arc::new(std::sync::Mutex::new(None));
+                let handler = ClientHandler {
+                    host: host.to_string(),
+                    port,
+                    policy: policy.clone(),
+                    rejection_reason: Arc::clone(&rejection_reason),
+                };
+                client::connect(config, (host, port), handler)
+                    .await
+                    .map_err(|e| {
+                        if let Some(reason) = rejection_reason.lock().unwrap().take() {
+                            anyhow::anyhow!("ssh connect {host}:{port} failed: {reason}")
+                        } else {
+                            anyhow::anyhow!("ssh connect {host}:{port} failed: {e}")
+                        }
+                    })
+            }
+
+            async fn connect_tunneled_handle(
+                config: Arc<client::Config>,
+                jump: &client::Handle<ClientHandler>,
+                host: &str,
+                port: u16,
+                policy: &HostKeyPolicy,
+            ) -> crate::Result<client::Handle<ClientHandler>> {
+                policy.validate_before_connect()?;
+                let ch = jump
+                    .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("proxyjump direct-tcpip to {host}:{port} failed: {e}")
+                    })?;
+                let rejection_reason = Arc::new(std::sync::Mutex::new(None));
+                let handler = ClientHandler {
+                    host: host.to_string(),
+                    port,
+                    policy: policy.clone(),
+                    rejection_reason: Arc::clone(&rejection_reason),
+                };
+                client::connect_stream(config, ch.into_stream(), handler)
+                    .await
+                    .map_err(|e| {
+                        if let Some(reason) = rejection_reason.lock().unwrap().take() {
+                            anyhow::anyhow!(
+                                "ssh connect via proxyjump {host}:{port} failed: {reason}"
+                            )
+                        } else {
+                            anyhow::anyhow!("ssh connect via proxyjump {host}:{port} failed: {e}")
+                        }
+                    })
+            }
+
+            let mut jumps = Vec::with_capacity(ep.options.proxy_jump.len());
+            for hop in &ep.options.proxy_jump {
+                let mut h = match jumps.last() {
+                    None => {
+                        connect_tcp_handle(make_config(), &hop.host, hop.port, &hop.host_key)
+                            .await?
+                    }
+                    Some(prev) => {
+                        connect_tunneled_handle(
+                            make_config(),
+                            prev,
+                            &hop.host,
+                            hop.port,
+                            &hop.host_key,
+                        )
+                        .await?
+                    }
+                };
+                Self::authenticate_handle(&mut h, &hop.host, &hop.user, &hop.auth).await?;
+                jumps.push(h);
+            }
+
+            let mut target_handle = match jumps.last() {
+                None => {
+                    connect_tcp_handle(make_config(), &ep.host, ep.port, &ep.options.host_key)
+                        .await?
+                }
+                Some(prev) => {
+                    connect_tunneled_handle(
+                        make_config(),
+                        prev,
+                        &ep.host,
+                        ep.port,
+                        &ep.options.host_key,
+                    )
+                    .await?
+                }
+            };
+            Self::authenticate_handle(&mut target_handle, &ep.host, &ep.user, &ep.auth).await?;
+            Ok(SshSession {
+                handle: target_handle,
+                _jumps: jumps,
+            })
+        }
+
+        async fn dial(ep: &SshEndpoint) -> crate::Result<SshSession> {
+            let policy = ep.options.connect_retries;
+            let mut attempt = 0usize;
+            loop {
+                let res = match ep.options.connect_timeout {
+                    Some(dur) => tokio::time::timeout(dur, Self::dial_once(ep))
+                        .await
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "ssh connect {}:{} timed out after {}s",
+                                ep.host,
+                                ep.port,
+                                dur.as_secs()
+                            )
+                        })?,
+                    None => Self::dial_once(ep).await,
+                };
+                match res {
+                    Ok(session) => return Ok(session),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let fatal_security_or_auth = msg.contains("authentication failed")
+                            || msg.contains("host key")
+                            || msg.contains("known_hosts")
+                            || msg.contains("UnknownKey")
+                            || msg.contains("pinned");
+                        if fatal_security_or_auth || attempt >= policy.max_retries {
+                            return Err(e);
+                        }
+                        let delay = policy.delay_for(attempt);
+                        tracing::warn!(
+                            "ssh: 连接 {}:{} 失败 ({msg}), {}ms 后重试 ({}/{})",
+                            ep.host,
+                            ep.port,
+                            delay.as_millis(),
+                            attempt + 1,
+                            policy.max_retries
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                    }
+                }
+            }
         }
 
         /// Re-establish the SSH session after a transient network drop.
         async fn reconnect(&self) -> crate::Result<()> {
-            let mut guard = self.handle.write().await;
-            if !guard.is_closed() {
+            let mut guard = self.session.write().await;
+            if !guard.handle.is_closed() {
                 // Another concurrent caller may already have reconnected; double-check
                 // by attempting to open and close nothing only if still closed.
             }
@@ -1061,8 +1400,9 @@ mod ssh {
         }
 
         async fn open_session_channel(&self) -> crate::Result<russh::Channel<client::Msg>> {
-            let guard = self.handle.read().await;
+            let guard = self.session.read().await;
             guard
+                .handle
                 .channel_open_session()
                 .await
                 .map_err(|e| anyhow::anyhow!("ssh channel open failed on {}: {e}", self.label))
@@ -1111,38 +1451,53 @@ mod ssh {
             let mut err_acc = StreamAccumulator::new(OutputStream::Stderr);
             let mut pw_sent = false;
 
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { ref data } => {
-                        out_acc.push(data, None, secret, &mut on_line);
-                    }
-                    ChannelMsg::ExtendedData { ref data, ext: 1 } => {
-                        let hits = err_acc.push(data, marker_bytes, secret, &mut on_line);
-                        if hits > 0 {
-                            if let Some(pw) = secret {
-                                if pw_sent {
-                                    let _ = channel.eof().await;
-                                    let _ = channel.close().await;
-                                    anyhow::bail!(
-                                        "sudo 提权认证失败(请检查 --become-password / become_password)"
-                                    );
+            let pump = async {
+                while let Some(msg) = channel.wait().await {
+                    match msg {
+                        ChannelMsg::Data { ref data } => {
+                            out_acc.push(data, None, secret, &mut on_line);
+                        }
+                        ChannelMsg::ExtendedData { ref data, ext: 1 } => {
+                            let hits = err_acc.push(data, marker_bytes, secret, &mut on_line);
+                            if hits > 0 {
+                                if let Some(pw) = secret {
+                                    if pw_sent {
+                                        let _ = channel.eof().await;
+                                        let _ = channel.close().await;
+                                        anyhow::bail!(
+                                            "sudo 提权认证失败(请检查 --become-password / become_password)"
+                                        );
+                                    }
+                                    let mut line = Vec::with_capacity(pw.len() + 1);
+                                    line.extend_from_slice(pw.as_bytes());
+                                    line.push(b'\n');
+                                    channel.data(&line[..]).await.map_err(|e| {
+                                        anyhow::anyhow!("sudo 密码写入 stdin 失败: {e}")
+                                    })?;
+                                    pw_sent = true;
                                 }
-                                let mut line = Vec::with_capacity(pw.len() + 1);
-                                line.extend_from_slice(pw.as_bytes());
-                                line.push(b'\n');
-                                channel.data(&line[..]).await.map_err(|e| {
-                                    anyhow::anyhow!("sudo 密码写入 stdin 失败: {e}")
-                                })?;
-                                pw_sent = true;
                             }
                         }
+                        ChannelMsg::ExtendedData { ref data, .. } => {
+                            out_acc.push(data, None, secret, &mut on_line);
+                        }
+                        ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
+                        _ => {}
                     }
-                    ChannelMsg::ExtendedData { ref data, .. } => {
-                        out_acc.push(data, None, secret, &mut on_line);
-                    }
-                    ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
-                    _ => {}
                 }
+                Ok::<(), anyhow::Error>(())
+            };
+
+            match self.endpoint.options.command_timeout {
+                Some(dur) => match tokio::time::timeout(dur, pump).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        let _ = channel.eof().await;
+                        let _ = channel.close().await;
+                        anyhow::bail!("ssh 命令执行超时({}s) on {}", dur.as_secs(), self.label);
+                    }
+                },
+                None => pump.await?,
             }
 
             Ok(CmdOutput {
@@ -1999,8 +2354,8 @@ mod ssh {
 
 #[cfg(feature = "ssh")]
 pub use ssh::{
-    verify_host_key_with_policy, BecomeConfig, HostKeyPolicy, HostKeyVerifier, SshAuth,
-    SshExecutor, SshOptions,
+    verify_host_key_with_policy, BecomeConfig, HostKeyPolicy, HostKeyVerifier, RetryPolicy,
+    SshAuth, SshExecutor, SshJump, SshOptions,
 };
 
 #[cfg(test)]

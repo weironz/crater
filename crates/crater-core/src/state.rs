@@ -14,10 +14,13 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::executor::Executor;
+use crate::executor::{sh_quote, Executor};
 
 /// Where each target records what crater put on it.
 pub const MARKER_DIR: &str = "/var/lib/crater/state";
+/// Where per-target atomic lock directories live during `apply` / `procedure`.
+pub const LOCK_DIR: &str = "/var/lib/crater/locks";
+const MARKER_SEP: &str = "__CRATER_MARKER_BOUNDARY_7f9a2c__";
 
 /// On-target deployment marker (one JSON file per task).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,9 +68,33 @@ pub struct JobRun {
 
 // ---- per-target markers (authoritative, written via the executor) -----------
 
+/// Ensure marker/lock identifiers cannot traverse directories or break paths.
+pub fn validate_marker_name(name: &str) -> crate::Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains("..")
+    {
+        anyhow::bail!("非法的 state marker 名称 `{name}`");
+    }
+    Ok(())
+}
+
 /// Write the deployment marker on the target (apply success). Idempotent.
 pub async fn write_marker(exec: &dyn Executor, m: &Marker) -> crate::Result<()> {
-    exec.run(&format!("mkdir -p {MARKER_DIR}")).await?;
+    validate_marker_name(&m.name)?;
+    let q_dir = sh_quote(MARKER_DIR);
+    let out = exec.run(&format!("mkdir -p {q_dir}")).await?;
+    if !out.ok() {
+        anyhow::bail!(
+            "创建 marker 目录 {MARKER_DIR} 失败(code {}): {}",
+            out.code,
+            out.stderr.trim()
+        );
+    }
     let json = serde_json::to_vec_pretty(m)?;
     exec.write_file(&format!("{MARKER_DIR}/{}.json", m.name), &json)
         .await
@@ -75,31 +102,259 @@ pub async fn write_marker(exec: &dyn Executor, m: &Marker) -> crate::Result<()> 
 
 /// Remove the marker on the target (delete success). Idempotent (`rm -f`).
 pub async fn remove_marker(exec: &dyn Executor, task: &str) -> crate::Result<()> {
-    exec.run(&format!("rm -f {MARKER_DIR}/{task}.json")).await?;
+    validate_marker_name(task)?;
+    let q_path = sh_quote(&format!("{MARKER_DIR}/{task}.json"));
+    let out = exec.run(&format!("rm -f {q_path}")).await?;
+    if !out.ok() {
+        anyhow::bail!(
+            "删除 marker {task} 失败(code {}): {}",
+            out.code,
+            out.stderr.trim()
+        );
+    }
     Ok(())
 }
 
 /// Read all markers on a target (authoritative `crater task list --host`).
+///
+/// Each file is framed independently so a single corrupted marker JSON is
+/// logged and skipped instead of truncating the rest of the listing.
 pub async fn read_markers(exec: &dyn Executor) -> crate::Result<Vec<Marker>> {
-    // One shot: cat every marker, each on its own line is invalid JSON, so we
-    // emit a JSON array by joining with commas via the shell.
-    let out = exec
-        .run(&format!(
-            "for f in {MARKER_DIR}/*.json; do [ -e \"$f\" ] && cat \"$f\"; done"
-        ))
-        .await?;
+    let q_dir = sh_quote(MARKER_DIR);
+    let q_sep = sh_quote(MARKER_SEP);
+    let cmd = format!(
+        "for f in {q_dir}/*.json; do [ -e \"$f\" ] && {{ printf '\\n%s\\n' {q_sep}; cat \"$f\"; printf '\\n'; }}; done"
+    );
+    let out = exec.run(&cmd).await?;
+    Ok(parse_delimited_markers(&out.stdout))
+}
+
+fn parse_delimited_markers(raw: &str) -> Vec<Marker> {
     let mut markers = Vec::new();
-    // Markers are pretty-printed objects concatenated; parse with a streaming
-    // deserializer that reads successive JSON values.
-    let de = serde_json::Deserializer::from_str(&out.stdout).into_iter::<Marker>();
+    if raw.contains(MARKER_SEP) {
+        for segment in raw.split(MARKER_SEP) {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Marker>(trimmed) {
+                Ok(m) => markers.push(m),
+                Err(e) => tracing::warn!("state: 跳过损坏的 marker 记录: {e}"),
+            }
+        }
+        return markers;
+    }
+
+    // Legacy fallback for mocks/outputs that emit concatenated JSON objects.
+    let de = serde_json::Deserializer::from_str(raw).into_iter::<Marker>();
     for m in de {
         match m {
             Ok(m) => markers.push(m),
             Err(e) if e.is_eof() => break,
-            Err(_) => break,
+            Err(e) => {
+                tracing::warn!("state: 跳过无法解析的 marker 输出: {e}");
+                break;
+            }
         }
     }
-    Ok(markers)
+    markers
+}
+
+// ---- fleet / target concurrency locks ---------------------------------------
+
+/// Metadata written inside a lock file/directory for diagnostics & stale TTL.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockInfo {
+    pub scope: String,
+    pub holder: String,
+    pub pid: u32,
+    pub acquired_at: i64,
+    /// Expiration epoch seconds (`0` = never expires unless explicitly removed).
+    pub expires_at: i64,
+}
+
+impl LockInfo {
+    pub fn new(scope: impl Into<String>, holder: impl Into<String>, ttl_secs: u64) -> Self {
+        let now = now_epoch();
+        Self {
+            scope: scope.into(),
+            holder: holder.into(),
+            pid: std::process::id(),
+            acquired_at: now,
+            expires_at: if ttl_secs == 0 {
+                0
+            } else {
+                now + ttl_secs as i64
+            },
+        }
+    }
+
+    pub fn is_expired(&self, now: i64) -> bool {
+        self.expires_at > 0 && now >= self.expires_at
+    }
+}
+
+/// Control-plane atomic file lock preventing concurrent runs against the same
+/// fleet/scope from this machine (or a shared filesystem).
+pub struct LocalFleetLock {
+    path: std::path::PathBuf,
+    info: LockInfo,
+    released: bool,
+}
+
+impl LocalFleetLock {
+    /// Acquire an exclusive lock at `path` with stale-lock TTL takeover.
+    pub fn acquire(
+        path: impl Into<std::path::PathBuf>,
+        scope: &str,
+        holder: &str,
+        ttl_secs: u64,
+    ) -> crate::Result<Self> {
+        use std::io::Write;
+        let path = path.into();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let info = LockInfo::new(scope, holder, ttl_secs);
+        let body = serde_json::to_vec_pretty(&info)?;
+
+        for attempt in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    f.write_all(&body)?;
+                    f.sync_all()?;
+                    return Ok(Self {
+                        path,
+                        info,
+                        released: false,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let existing = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<LockInfo>(&s).ok());
+                    let now = now_epoch();
+                    if attempt == 0 && existing.as_ref().is_some_and(|i| i.is_expired(now)) {
+                        tracing::warn!(
+                            "state: 接管过期的本地锁 {} (holder={:?})",
+                            path.display(),
+                            existing.as_ref().map(|i| i.holder.as_str())
+                        );
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    let detail = existing
+                        .map(|i| {
+                            format!(
+                                "holder={}, pid={}, acquired_at={}",
+                                i.holder,
+                                i.pid,
+                                fmt_epoch(i.acquired_at)
+                            )
+                        })
+                        .unwrap_or_else(|| "holder=unknown".to_string());
+                    anyhow::bail!("机群锁 {} 已被占用 ({detail})", path.display());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("获取机群锁 {} 失败", path.display())
+    }
+
+    pub fn info(&self) -> &LockInfo {
+        &self.info
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn release(mut self) -> crate::Result<()> {
+        self.released = true;
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Drop for LocalFleetLock {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Target-side atomic lock backed by `mkdir` (POSIX-atomic across local FS & SSH).
+pub struct RemoteHostLock {
+    dir: String,
+    info: LockInfo,
+}
+
+impl RemoteHostLock {
+    pub async fn acquire(
+        exec: &dyn Executor,
+        scope: &str,
+        holder: &str,
+        ttl_secs: u64,
+    ) -> crate::Result<Self> {
+        validate_marker_name(scope)?;
+        let dir = format!("{LOCK_DIR}/{scope}");
+        let q_parent = sh_quote(LOCK_DIR);
+        let q_dir = sh_quote(&dir);
+        let q_meta = sh_quote(&format!("{dir}/owner.json"));
+        let info = LockInfo::new(scope, holder, ttl_secs);
+        let now = now_epoch();
+
+        for attempt in 0..2 {
+            let out = exec
+                .run(&format!("mkdir -p {q_parent} && mkdir {q_dir}"))
+                .await?;
+            if out.ok() {
+                let json = serde_json::to_vec_pretty(&info)?;
+                exec.write_file(&format!("{dir}/owner.json"), &json).await?;
+                return Ok(Self { dir, info });
+            }
+            let existing = exec
+                .run(&format!("cat {q_meta} 2>/dev/null || true"))
+                .await
+                .ok()
+                .and_then(|o| serde_json::from_str::<LockInfo>(o.stdout.trim()).ok());
+            if attempt == 0 && existing.as_ref().is_some_and(|i| i.is_expired(now)) {
+                let _ = exec.run(&format!("rm -rf {q_dir}")).await;
+                continue;
+            }
+            let detail = existing
+                .map(|i| format!("holder={}, pid={}", i.holder, i.pid))
+                .unwrap_or_else(|| out.stderr.trim().to_string());
+            anyhow::bail!("目标机锁 {dir} 已被占用 ({detail})");
+        }
+        anyhow::bail!("获取目标机锁 {dir} 失败")
+    }
+
+    pub fn info(&self) -> &LockInfo {
+        &self.info
+    }
+
+    pub async fn release(self, exec: &dyn Executor) -> crate::Result<()> {
+        let q_dir = sh_quote(&self.dir);
+        let out = exec.run(&format!("rm -rf {q_dir}")).await?;
+        if !out.ok() {
+            anyhow::bail!(
+                "释放目标机锁 {} 失败(code {}): {}",
+                self.dir,
+                out.code,
+                out.stderr.trim()
+            );
+        }
+        Ok(())
+    }
 }
 
 // ---- control-side aggregate DB ----------------------------------------------
@@ -368,4 +623,137 @@ pub fn fmt_epoch(secs: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::CmdOutput;
+    use std::sync::Mutex;
+
+    struct FakeExec {
+        cmds: Mutex<Vec<String>>,
+        fail_mkdir: Mutex<bool>,
+        owner_json: Mutex<String>,
+    }
+
+    #[async_trait]
+    impl Executor for FakeExec {
+        async fn run(&self, cmd: &str) -> crate::Result<CmdOutput> {
+            self.cmds.lock().unwrap().push(cmd.to_string());
+            if cmd.contains("&& mkdir ") {
+                let mut fail = self.fail_mkdir.lock().unwrap();
+                if *fail {
+                    *fail = false;
+                    return Ok(CmdOutput {
+                        code: 1,
+                        stdout: String::new(),
+                        stderr: "File exists".into(),
+                    });
+                }
+            }
+            if cmd.contains("cat ") && cmd.contains("owner.json") {
+                return Ok(CmdOutput {
+                    code: 0,
+                    stdout: self.owner_json.lock().unwrap().clone(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(CmdOutput {
+                code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+
+        async fn write_file(&self, _path: &str, content: &[u8]) -> crate::Result<()> {
+            *self.owner_json.lock().unwrap() = String::from_utf8_lossy(content).into_owned();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn validate_marker_name_rejects_traversal_and_separators() {
+        assert!(validate_marker_name("k8s-core").is_ok());
+        assert!(validate_marker_name("app.v1_prod").is_ok());
+        for bad in ["", ".", "..", "../etc", "a/b", "a\\b", "foo..bar"] {
+            assert!(validate_marker_name(bad).is_err(), "should reject `{bad}`");
+        }
+    }
+
+    #[test]
+    fn parse_delimited_markers_skips_corrupt_entry_and_keeps_valid_ones() {
+        let good1 = r#"{"name":"a","deployment":"a","version":"1","source":"s","applied_at":1}"#;
+        let bad = r#"{"name":"broken", not-json"#;
+        let good2 = r#"{"name":"b","deployment":"b","version":"2","source":"s","applied_at":2}"#;
+        let raw = format!("\n{MARKER_SEP}\n{good1}\n{MARKER_SEP}\n{bad}\n{MARKER_SEP}\n{good2}\n");
+        let parsed = parse_delimited_markers(&raw);
+        let names: Vec<_> = parsed.into_iter().map(|m| m.name).collect();
+        assert_eq!(names, vec!["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn remove_marker_quotes_path_safely() {
+        let exec = FakeExec {
+            cmds: Mutex::new(Vec::new()),
+            fail_mkdir: Mutex::new(false),
+            owner_json: Mutex::new(String::new()),
+        };
+        remove_marker(&exec, "my'task").await.unwrap();
+        let cmds = exec.cmds.lock().unwrap();
+        assert!(cmds[0].contains("'"), "must shell-quote path: {}", cmds[0]);
+        assert!(cmds[0].contains("my'\\''task.json"), "{}", cmds[0]);
+    }
+
+    #[test]
+    fn local_fleet_lock_enforces_exclusion_stale_takeover_and_drop_release() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("fleet.lock");
+
+        let lock1 = LocalFleetLock::acquire(&path, "prod", "ci-1", 60).unwrap();
+        assert!(LocalFleetLock::acquire(&path, "prod", "ci-2", 60).is_err());
+        drop(lock1);
+        assert!(!path.exists());
+
+        // Write an expired lock and ensure acquire takes it over cleanly.
+        let expired = LockInfo {
+            scope: "prod".into(),
+            holder: "dead-ci".into(),
+            pid: 99999,
+            acquired_at: 10,
+            expires_at: 20,
+        };
+        std::fs::write(&path, serde_json::to_vec(&expired).unwrap()).unwrap();
+        let lock2 = LocalFleetLock::acquire(&path, "prod", "ci-3", 60).unwrap();
+        assert_eq!(lock2.info().holder, "ci-3");
+        lock2.release().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn remote_host_lock_takes_over_expired_lock_and_releases() {
+        let expired = LockInfo {
+            scope: "prod".into(),
+            holder: "stale".into(),
+            pid: 1,
+            acquired_at: 1,
+            expires_at: 2,
+        };
+        let exec = FakeExec {
+            cmds: Mutex::new(Vec::new()),
+            fail_mkdir: Mutex::new(true),
+            owner_json: Mutex::new(serde_json::to_string(&expired).unwrap()),
+        };
+        let lock = RemoteHostLock::acquire(&exec, "prod", "runner-2", 120)
+            .await
+            .unwrap();
+        assert_eq!(lock.info().holder, "runner-2");
+        lock.release(&exec).await.unwrap();
+        assert!(exec
+            .cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("rm -rf")));
+    }
 }

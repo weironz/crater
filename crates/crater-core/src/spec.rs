@@ -32,9 +32,254 @@ impl CraterSpec {
     }
 
     pub fn from_yaml_file(path: &Path) -> crate::Result<Self> {
-        let text = std::fs::read_to_string(path)?;
-        Self::from_yaml_str(&text)
+        Self::from_yaml_file_with_vault(path, None)
     }
+
+    /// Load an inventory file (decrypting it if it is a Crater vault envelope),
+    /// then merge optional sibling `group_vars/` and `host_vars/` directories.
+    pub fn from_yaml_file_with_vault(
+        path: &Path,
+        vault_password: Option<&str>,
+    ) -> crate::Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        let text = maybe_decrypt_vault(&raw, path, vault_password)?;
+        let mut spec = Self::from_yaml_str(&text)?;
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            load_vars_dirs(&mut spec.inventory, dir, vault_password)?;
+        }
+        Ok(spec)
+    }
+
+    /// Parse dynamic inventory output in either native Crater YAML/JSON format
+    /// (`{ "inventory": { ... } }`) or Ansible dynamic inventory JSON format
+    /// (`{ "_meta": { "hostvars": { ... } }, "<group>": { "hosts": [...], "vars": {...}, "children": [...] } }`).
+    pub fn from_dynamic_output(text: &str) -> crate::Result<Self> {
+        let clean = strip_utf8_bom(text).trim();
+        if clean.is_empty() {
+            anyhow::bail!("动态 inventory 输出为空");
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(clean) {
+            if val.get("inventory").is_some() {
+                return Ok(serde_json::from_value(val)?);
+            }
+            if val.is_object() {
+                return parse_ansible_dynamic_json(&val);
+            }
+        }
+        Self::from_yaml_str(clean)
+    }
+
+    /// Execute a dynamic inventory script/binary (e.g. `./inv.py --list`) and parse
+    /// its stdout via [`CraterSpec::from_dynamic_output`].
+    pub fn from_dynamic_script(path: &Path) -> crate::Result<Self> {
+        let out = std::process::Command::new(path)
+            .arg("--list")
+            .output()
+            .map_err(|e| anyhow::anyhow!("执行动态 inventory {} 失败: {e}", path.display()))?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "动态 inventory {} 退出非零 ({:?}): {}",
+                path.display(),
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Self::from_dynamic_output(&text)
+    }
+
+    /// Fetch a dynamic inventory JSON/YAML document over HTTP(S).
+    #[cfg(feature = "http")]
+    pub async fn from_http_url(url: &str) -> crate::Result<Self> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .connect_timeout(crate::DEFAULT_CONNECT_TIMEOUT)
+            .timeout(crate::DEFAULT_READ_TIMEOUT)
+            .build()?;
+        let resp = client.get(url).send().await?.error_for_status()?;
+        let text = resp.text().await?;
+        Self::from_dynamic_output(&text)
+    }
+}
+
+fn maybe_decrypt_vault(
+    raw: &str,
+    path: &Path,
+    vault_password: Option<&str>,
+) -> crate::Result<String> {
+    #[cfg(feature = "vault")]
+    if crate::vault::is_vault_encrypted(raw) {
+        let pw = crate::vault::resolve_vault_password(vault_password, None)?;
+        let pt = crate::vault::decrypt(raw, &pw).map_err(|e| {
+            anyhow::anyhow!("解密 inventory/vars 文件 {} 失败: {e}", path.display())
+        })?;
+        return String::from_utf8(pt.to_vec())
+            .map_err(|e| anyhow::anyhow!("解密结果不是有效 UTF-8 ({}): {e}", path.display()));
+    }
+    #[cfg(not(feature = "vault"))]
+    let _ = (path, vault_password);
+    Ok(raw.to_string())
+}
+
+fn yaml_value_to_string(v: &serde_yaml::Value) -> String {
+    match v {
+        serde_yaml::Value::Null => String::new(),
+        serde_yaml::Value::Bool(b) => b.to_string(),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        serde_yaml::Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn load_var_map_file(
+    path: &Path,
+    vault_password: Option<&str>,
+) -> crate::Result<BTreeMap<String, String>> {
+    let raw = std::fs::read_to_string(path)?;
+    let text = maybe_decrypt_vault(&raw, path, vault_password)?;
+    let map: BTreeMap<String, serde_yaml::Value> = serde_yaml::from_str(strip_utf8_bom(&text))
+        .map_err(|e| anyhow::anyhow!("解析 vars 文件 {} 失败: {e}", path.display()))?;
+    Ok(map
+        .into_iter()
+        .map(|(k, v)| (k, yaml_value_to_string(&v)))
+        .collect())
+}
+
+fn find_vars_file(dir: &Path, stem: &str) -> Option<PathBuf> {
+    for ext in ["yaml", "yml"] {
+        let p = dir.join(format!("{stem}.{ext}"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Load Ansible-compatible sibling `group_vars/` and `host_vars/` directories
+/// without clobbering higher-precedence inline vars already defined in the file.
+fn load_vars_dirs(
+    inv: &mut Inventory,
+    base_dir: &Path,
+    vault_password: Option<&str>,
+) -> crate::Result<()> {
+    let gv_dir = base_dir.join("group_vars");
+    if gv_dir.is_dir() {
+        if let Some(all_file) = find_vars_file(&gv_dir, "all") {
+            let mut loaded = load_var_map_file(&all_file, vault_password)?;
+            loaded.extend(std::mem::take(&mut inv.vars));
+            inv.vars = loaded;
+        }
+        for (group_name, group) in inv.groups.iter_mut() {
+            if let Some(gf) = find_vars_file(&gv_dir, group_name) {
+                let mut loaded = load_var_map_file(&gf, vault_password)?;
+                loaded.extend(std::mem::take(&mut group.vars));
+                group.vars = loaded;
+            }
+        }
+    }
+
+    let hv_dir = base_dir.join("host_vars");
+    if hv_dir.is_dir() {
+        for host in inv.hosts.iter_mut() {
+            if let Some(hf) = find_vars_file(&hv_dir, &host.name) {
+                let mut loaded = load_var_map_file(&hf, vault_password)?;
+                loaded.extend(std::mem::take(&mut host.vars));
+                host.vars = loaded;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_value_to_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_ansible_dynamic_json(val: &serde_json::Value) -> crate::Result<CraterSpec> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("动态 inventory JSON 顶层必须是对象"))?;
+    let mut inv = Inventory::default();
+    let mut host_map: BTreeMap<String, Host> = BTreeMap::new();
+
+    if let Some(hostvars) = obj
+        .get("_meta")
+        .and_then(|m| m.get("hostvars"))
+        .and_then(|h| h.as_object())
+    {
+        for (name, hv) in hostvars {
+            let mut h = Host {
+                name: name.clone(),
+                address: name.clone(),
+                ..Host::local()
+            };
+            if let Some(hv_obj) = hv.as_object() {
+                for (k, v) in hv_obj {
+                    match k.as_str() {
+                        "ansible_host" | "address" => h.address = json_value_to_string(v),
+                        "ansible_user" | "user" => h.user = json_value_to_string(v),
+                        "ansible_port" | "port" => {
+                            if let Some(p) = v.as_u64() {
+                                h.port = p as u16;
+                            }
+                        }
+                        "ansible_ssh_private_key_file" | "key" => {
+                            h.key = Some(PathBuf::from(json_value_to_string(v)));
+                        }
+                        _ => {
+                            h.vars.insert(k.clone(), json_value_to_string(v));
+                        }
+                    }
+                }
+            }
+            host_map.insert(name.clone(), h);
+        }
+    }
+
+    for (key, entry) in obj {
+        if key == "_meta" {
+            continue;
+        }
+        let Some(g_obj) = entry.as_object() else {
+            continue;
+        };
+        let mut group = Group::default();
+        if let Some(hosts) = g_obj.get("hosts").and_then(|h| h.as_array()) {
+            for h_val in hosts {
+                if let Some(hn) = h_val.as_str() {
+                    group.hosts.push(hn.to_string());
+                    host_map.entry(hn.to_string()).or_insert_with(|| Host {
+                        name: hn.to_string(),
+                        address: hn.to_string(),
+                        ..Host::local()
+                    });
+                }
+            }
+        }
+        if let Some(children) = g_obj.get("children").and_then(|c| c.as_array()) {
+            for c_val in children {
+                if let Some(cn) = c_val.as_str() {
+                    group.groups.push(cn.to_string());
+                }
+            }
+        }
+        if let Some(vars) = g_obj.get("vars").and_then(|v| v.as_object()) {
+            for (k, v) in vars {
+                group.vars.insert(k.clone(), json_value_to_string(v));
+            }
+        }
+        inv.groups.insert(key.clone(), group);
+    }
+
+    inv.hosts = host_map.into_values().collect();
+    inv.resolve();
+    Ok(CraterSpec { inventory: inv })
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -208,6 +453,10 @@ pub struct SshOverrides {
     pub strict_host_key_disable: bool,
     pub keepalive_interval: Option<Option<Duration>>,
     pub keepalive_max: Option<usize>,
+    pub connect_timeout: Option<Duration>,
+    pub command_timeout: Option<Duration>,
+    pub proxy_jump: Vec<String>,
+    pub use_ssh_agent: bool,
     pub allow_password_auth: Option<bool>,
     pub allow_pubkey_auth: Option<bool>,
 }
@@ -460,5 +709,54 @@ inventory:
         assert!(!dbg.contains("SshPass!99"), "{dbg}");
         assert!(!dbg.contains("SudoPass!88"), "{dbg}");
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn loads_sibling_group_vars_and_host_vars_with_inline_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let gv = dir.path().join("group_vars");
+        let hv = dir.path().join("host_vars");
+        std::fs::create_dir_all(&gv).unwrap();
+        std::fs::create_dir_all(&hv).unwrap();
+
+        std::fs::write(gv.join("all.yaml"), "env: prod\nport: 80\n").unwrap();
+        std::fs::write(gv.join("web.yml"), "port: 8080\nrole_tag: frontend\n").unwrap();
+        std::fs::write(hv.join("n1.yaml"), "tier: canary\n").unwrap();
+
+        let inv_path = dir.path().join("inventory.yaml");
+        std::fs::write(
+            &inv_path,
+            "inventory:\n  hosts:\n    - name: n1\n      address: 10.0.0.1\n      vars:\n        env: staging\n  groups:\n    web:\n      hosts: [n1]\n",
+        )
+        .unwrap();
+
+        let mut spec = CraterSpec::from_yaml_file(&inv_path).unwrap();
+        spec.inventory.resolve();
+        let vars = &spec.inventory.hosts[0].vars;
+        assert_eq!(vars.get("env").map(String::as_str), Some("staging"));
+        assert_eq!(vars.get("port").map(String::as_str), Some("8080"));
+        assert_eq!(vars.get("role_tag").map(String::as_str), Some("frontend"));
+        assert_eq!(vars.get("tier").map(String::as_str), Some("canary"));
+    }
+
+    #[test]
+    fn parses_ansible_style_dynamic_inventory_json() {
+        let json = r#"{
+            "_meta": {
+                "hostvars": {
+                    "web1": { "ansible_host": "10.0.1.10", "ansible_user": "ubuntu", "ansible_port": 2222, "zone": "a" }
+                }
+            },
+            "web": { "hosts": ["web1"], "vars": { "tier": "edge" } }
+        }"#;
+        let spec = CraterSpec::from_dynamic_output(json).unwrap();
+        assert_eq!(spec.inventory.hosts.len(), 1);
+        let h = &spec.inventory.hosts[0];
+        assert_eq!(h.address, "10.0.1.10");
+        assert_eq!(h.user, "ubuntu");
+        assert_eq!(h.port, 2222);
+        assert_eq!(h.vars.get("zone").map(String::as_str), Some("a"));
+        assert_eq!(h.vars.get("tier").map(String::as_str), Some("edge"));
+        assert!(h.roles.contains(&"web".to_string()));
     }
 }
