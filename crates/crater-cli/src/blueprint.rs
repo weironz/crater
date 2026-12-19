@@ -378,21 +378,49 @@ pub async fn verify_blueprint_json(
     target: &TargetOpts,
     sets: &[String],
     json_out: Option<&Path>,
+    notify_url: Option<&str>,
 ) -> Result<()> {
     VERIFY_JSON.with(|v| *v.borrow_mut() = Some(Vec::new()));
     let r = run_on_targets(path, target, sets, Mode::Verify, &Lens::default()).await;
     let entries = VERIFY_JSON
         .with(|v| v.borrow_mut().take())
         .unwrap_or_default();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let doc = serde_json::json!({
+        "blueprint": path.display().to_string(),
+        "inventory": target.inventory.as_ref().map(|p| p.display().to_string()),
+        "ts": ts,
+        "hosts": entries,
+    });
     if let Some(out) = json_out {
-        let doc = serde_json::json!({
-            "blueprint": path.display().to_string(),
-            "inventory": target.inventory.as_ref().map(|p| p.display().to_string()),
-            "ts": std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
-            "hosts": entries,
-        });
         std::fs::write(out, serde_json::to_string_pretty(&doc)?)?;
+    }
+    if let Some(url) = notify_url {
+        let drifted_hosts: Vec<String> = entries
+            .iter()
+            .filter(|e| e.get("verdict").and_then(|v| v.as_str()) != Some("in_sync"))
+            .filter_map(|e| e.get("host").and_then(|h| h.as_str()).map(str::to_string))
+            .collect();
+        if r.is_err() || !drifted_hosts.is_empty() {
+            let summary = format!(
+                "crater verify 检测到漂移/异常: blueprint={}, hosts=[{}]",
+                path.display(),
+                drifted_hosts.join(", ")
+            );
+            let payload = serde_json::json!({
+                "text": crater_core::secret::global_secrets().redact(&summary),
+                "blueprint": path.display().to_string(),
+                "ts": ts,
+                "drifted_hosts": drifted_hosts,
+                "hosts": entries,
+            });
+            if let Err(e) = crater_core::source::post_json_webhook(url, &payload).await {
+                oops!("发送 drift webhook 通知失败 ({url}): {e}");
+            }
+        }
     }
     r
 }
@@ -463,6 +491,7 @@ async fn run_on_targets(
     lens: &Lens,
 ) -> Result<()> {
     let converge = mode == Mode::Apply;
+    let _ = crate::plugin_host::discover_and_register(&[base_dir(path).join("plugins")]);
     let store = FileStore::default_location();
     let bp = load(path)?;
     // 栈参数在前、CLI `--set` 在后 —— 后者赢。运行期的优先级层数因此没变,
@@ -735,7 +764,7 @@ async fn run_on_targets(
                 continue;
             }
 
-            print_plan(&bp, &plan, converge);
+            print_plan_with_diff(&bp, &plan, converge, target.diff, &ctx);
             report_closure(&bp, &scope);
 
             if converge {
@@ -2002,13 +2031,67 @@ pub(crate) fn parse_sets(sets: &[String]) -> Result<Vec<(String, Yaml)>> {
         .collect()
 }
 
-fn print_plan(bp: &Blueprint, p: &Plan, will_execute: bool) {
+fn print_plan_with_diff(
+    bp: &Blueprint,
+    p: &Plan,
+    will_execute: bool,
+    show_diff: bool,
+    ctx: &dyn crater_ir::verbs::Ctx,
+) {
     let _ = (bp, will_execute); // 模式与蓝图名已在机群层报过一次
+    let secrets = crater_core::secret::global_secrets();
     for item in &p.items {
         let sigil = item.change.sigil();
         say!("  {sigil} {:<44} {}", item.label(), describe(&item.change));
         for f in item.change.fields() {
             say!("       {f}");
+            if show_diff
+                && (f.from.as_deref().is_some_and(|s| s.contains('\n'))
+                    || f.to.as_deref().is_some_and(|s| s.contains('\n')))
+            {
+                let old = secrets.redact(f.from.as_deref().unwrap_or_default());
+                let new = secrets.redact(f.to.as_deref().unwrap_or_default());
+                let udiff = crater_core::diff::unified_diff(
+                    &format!("remote:{}", f.field),
+                    &format!("desired:{}", f.field),
+                    &old,
+                    &new,
+                    3,
+                );
+                for line in udiff.lines() {
+                    say!("         {line}");
+                }
+            }
+        }
+        if show_diff
+            && item.ty == "template"
+            && matches!(item.change, Change::Create(_) | Change::Update(_))
+        {
+            if let (Some(mat), Some(dest)) = (
+                item.args.get("material").and_then(|v| v.as_str()),
+                item.args.get("dest").and_then(|v| v.as_str()),
+            ) {
+                if let Ok(Some(rendered)) = ctx.render_material(mat) {
+                    let old_raw = match ctx
+                        .probe(&format!("cat {}", crater_core::executor::sh_quote(dest)))
+                    {
+                        Ok((0, s)) => s,
+                        _ => String::new(),
+                    };
+                    let old = secrets.redact(&old_raw);
+                    let new = secrets.redact(&rendered);
+                    let udiff = crater_core::diff::unified_diff(
+                        &format!("remote:{dest}"),
+                        &format!("desired:{mat}"),
+                        &old,
+                        &new,
+                        3,
+                    );
+                    for line in udiff.lines() {
+                        say!("         {line}");
+                    }
+                }
+            }
         }
     }
     say!("计划 {}", p.summary());

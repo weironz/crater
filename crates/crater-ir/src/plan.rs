@@ -537,12 +537,11 @@ pub fn destroy(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx) -> Result<RunReport
     Ok(report)
 }
 
-/// 类型解析:先内建(L1),再 blueprint 自定义(L2)。
-/// L2 的五动词由 procedure 实现,执行器落在 P1 —— 现在诚实地返回 None,
-/// plan 里显示 `?` 而不是假装成功。
+/// 类型解析:先内建(L1),再已注册外部插件(L3)。
+/// L2 的五动词由 `plan_custom` + procedure 执行。
 fn resolve_type(bp: &Blueprint, name: &str) -> Option<&'static dyn ResourceType> {
     let _ = bp;
-    crate::builtins::get(name)
+    crate::builtins::get(name).or_else(|| crate::plugin::get_plugin(name))
 }
 
 /// 自定义类型(L2)的 observe + diff。

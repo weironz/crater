@@ -182,6 +182,39 @@ impl ExternalResourceType {
     }
 }
 
+/// Process-wide registry of discovered L3 external resource plugins.
+fn plugin_registry(
+) -> &'static std::sync::RwLock<std::collections::BTreeMap<String, &'static dyn ResourceType>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::BTreeMap<String, &'static dyn ResourceType>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::RwLock::new(std::collections::BTreeMap::new()))
+}
+
+/// Register an external L3 resource plugin so `plan` / `converge` / `procedure`
+/// can resolve it by type name after L1 builtins.
+pub fn register_plugin(name: impl Into<String>, transport: Box<dyn PluginTransport>) {
+    let name_str = name.into();
+    let boxed = Box::new(ExternalResourceType::new(name_str.clone(), transport));
+    let leaked: &'static dyn ResourceType = Box::leak(boxed);
+    if let Ok(mut guard) = plugin_registry().write() {
+        guard.insert(name_str, leaked);
+    }
+}
+
+/// Look up a registered L3 external plugin by resource type name.
+pub fn get_plugin(name: &str) -> Option<&'static dyn ResourceType> {
+    plugin_registry().read().ok()?.get(name).copied()
+}
+
+/// List all currently registered L3 external plugin type names.
+pub fn list_plugins() -> Vec<String> {
+    plugin_registry()
+        .read()
+        .map(|g| g.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
 fn args_to_json(args: &ResolvedArgs) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     for (k, v) in args {

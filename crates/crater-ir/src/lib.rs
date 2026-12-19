@@ -17,6 +17,7 @@ pub mod jsonschema;
 pub mod lint;
 pub mod loc;
 pub mod materials;
+pub mod os_shell;
 pub mod parse;
 pub mod plan;
 pub mod plugin;

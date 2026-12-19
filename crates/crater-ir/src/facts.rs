@@ -93,14 +93,14 @@ fn trim(s: &str) -> String {
     s.trim().to_string()
 }
 
-/// `uname -m` 的方言归一到 OCI 平台名 —— 物料变体条件写 `arm64` 就够,
-/// 不必让每个作者都记住 `aarch64`/`x86_64` 这些别名。
+/// `uname -m` / PowerShell `$env:PROCESSOR_ARCHITECTURE` 的方言归一到 OCI 平台名 ——
+/// 物料变体条件写 `arm64` 就够,不必让每个作者都记住 `aarch64`/`x86_64`/`AMD64` 这些别名。
 fn normalize_arch(s: &str) -> String {
-    match s.trim() {
+    match s.trim().to_ascii_lowercase().as_str() {
         "x86_64" | "amd64" => "amd64",
         "aarch64" | "arm64" => "arm64",
         "armv7l" => "arm",
-        other => other,
+        _ => return s.trim().to_string(),
     }
     .to_string()
 }
@@ -111,7 +111,7 @@ pub struct Facts<'a> {
     cache: RefCell<BTreeMap<String, Yaml>>,
 }
 
-const BATCH_PREFIX: &str = "__CRATER_FACT__:";
+pub(crate) const BATCH_PREFIX: &str = "__CRATER_FACT__:";
 
 /// Build a single read-only shell probe that collects every whitelisted fact
 /// in one SSH round-trip instead of N sequential channel execs.
@@ -157,18 +157,23 @@ impl<'a> Facts<'a> {
     }
 
     /// 一次性把白名单探全 —— plan 之前优先用单次批量探针（一次 SSH 往返），
-    /// 若目标返回非批量格式（如旧 mock 或非 POSIX shell），自动回退到逐项探测。
+    /// POSIX 批量失败时再尝试 Windows PowerShell 批量探针，仍不兼容则回退逐项探测。
     pub fn gather_all(&self) -> anyhow::Result<BTreeMap<String, Yaml>> {
         if self.cache.borrow().is_empty() {
-            if let Ok((0, out)) = self.ctx.probe(&batched_probe_script()) {
-                if let Some(parsed) = parse_batched_facts(&out) {
-                    let mut cache = self.cache.borrow_mut();
-                    for spec in FACTS {
-                        let raw = parsed.get(spec.name).map(String::as_str).unwrap_or("");
-                        let value = (spec.normalize)(raw);
-                        cache.insert(spec.name.to_string(), Yaml::String(value));
+            for probe_cmd in [
+                batched_probe_script(),
+                crate::os_shell::windows_batched_facts_script(),
+            ] {
+                if let Ok((0, out)) = self.ctx.probe(&probe_cmd) {
+                    if let Some(parsed) = parse_batched_facts(&out) {
+                        let mut cache = self.cache.borrow_mut();
+                        for spec in FACTS {
+                            let raw = parsed.get(spec.name).map(String::as_str).unwrap_or("");
+                            let value = (spec.normalize)(raw);
+                            cache.insert(spec.name.to_string(), Yaml::String(value));
+                        }
+                        return Ok(cache.clone());
                     }
-                    return Ok(cache.clone());
                 }
             }
         }

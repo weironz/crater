@@ -211,6 +211,26 @@ mod timeout_tests {
     }
 }
 
+/// POST a JSON alert/webhook payload (secret-redacted) over pure-Rust TLS.
+pub async fn post_json_webhook(url: &str, payload: &serde_json::Value) -> crate::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let body = crate::secret::global_secrets().redact(&payload.to_string());
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let resp = client
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("webhook returned HTTP {}", resp.status());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

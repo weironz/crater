@@ -662,6 +662,9 @@ enum Cmd {
         /// Write a machine-readable verify report here (per-host verdicts).
         #[arg(long, value_name = "FILE")]
         json: Option<PathBuf>,
+        /// Optional HTTP(S) webhook URL alerted only when drift/failure is detected.
+        #[arg(long, value_name = "URL")]
+        notify_url: Option<String>,
         /// Blueprint file (new IR pipeline).
         #[arg(short, long)]
         file: Option<PathBuf>,
@@ -1658,6 +1661,7 @@ async fn run_main() -> Result<()> {
         }
         Cmd::Verify {
             json,
+            notify_url,
             file,
             source,
             target,
@@ -1673,6 +1677,7 @@ async fn run_main() -> Result<()> {
                         &r.target,
                         &r.sets,
                         json.as_deref(),
+                        notify_url.as_deref(),
                     )
                     .await
                 }

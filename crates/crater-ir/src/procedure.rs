@@ -177,6 +177,7 @@ fn run_step(
     }
 
     let rt = crate::builtins::get(&step.ty)
+        .or_else(|| crate::plugin::get_plugin(&step.ty))
         .ok_or_else(|| anyhow::anyhow!(where_(&format!("类型 `{}` 没有实现", step.ty))))?;
 
     targets.note(&format!(

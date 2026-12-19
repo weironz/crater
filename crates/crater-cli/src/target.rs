@@ -114,6 +114,9 @@ pub(crate) struct TargetOpts {
     /// 输出 CI 兼容的 JUnit XML 执行报告
     #[arg(long, value_name = "FILE")]
     pub(crate) junit_xml: Option<PathBuf>,
+    /// 在 plan/apply 预览中输出脱敏后的行级 unified diff
+    #[arg(long)]
+    pub(crate) diff: bool,
 }
 
 impl fmt::Debug for TargetOpts {
