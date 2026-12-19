@@ -118,7 +118,7 @@ New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell `
 Restart-Service sshd
 ```
 
-- 保持默认 `cmd.exe`：`shell` 资源里写的命令按 `cmd.exe` 语法执行；事实采集与 `blockinfile` / `hosts_entry` / `sync_dir` 使用与 shell 无关的 `powershell -EncodedCommand` 包装，在两种 `DefaultShell` 下都可用；`file` / `service` / `copy` / `symlink` / `firewall` 是否经同样的包装，取决于所装 `crater` 版本，拿不准时请直接改成 PowerShell。
+- 保持默认 `cmd.exe`：`crater` 的 Windows 调度层（`MaterialCtx`）会自动通过 `ps_cmd_safe`（`powershell -NoProfile -NonInteractive -InputFormat None -EncodedCommand ...`）封装命令，因此事实采集、`file` / `service` / `copy` / `symlink` / `firewall` / `blockinfile` / `hosts_entry` / `sync_dir` 以及经蓝图调度的 `shell` 资源在 `cmd.exe` 和 PowerShell 两种 `DefaultShell` 下均以 PowerShell 语义运行。若使用 `crater run` 直接发即席命令，仍按目标机 `DefaultShell` 解析。
 - `Restart-Service sshd` 之后新建的会话才会使用新的 `DefaultShell`。
 
 ### 9.2 公钥路径与 ACL
@@ -157,7 +157,7 @@ icacls.exe $f /inheritance:r /grant "${env:USERNAME}:F" /grant 'SYSTEM:F'
 | `blockinfile` | 支持 | 读取走 PowerShell，写回经 `write_file`（CRLF 换行） |
 | `hosts_entry` | 支持 | 操作 `C:\Windows\System32\drivers\etc\hosts` |
 | `sync_dir` | 支持 | 通过 `robocopy /E`（`purge` 时 `/PURGE`）同步，退出码 ≥ 8 视为失败 |
-| `shell` | 可用（命令原样交给 `DefaultShell`） | 命令需自行匹配 `cmd.exe` / PowerShell 语法 |
+| `shell` | 支持（蓝图经 `MaterialCtx` 统一走 PowerShell 包装） | 蓝图 `shell` 命令在 Windows 目标上按 PowerShell 语法执行；`crater run` 即席命令按 `DefaultShell` 解析 |
 | `repo` 及包/运行时/主机类等其余资源 | **不支持** | 源码中无 Windows 分支，仍面向 Linux（apt/yum、`systemd` 等）；Windows 目标请改用 `shell` 或 L3 插件 |
 
 > 判定依据：资源实现里存在 `ctx.is_windows()` 分支；未在表中列出的资源一律视为不支持 Windows。变更记录见 [`CHANGELOG.md`](../../CHANGELOG.md)。
