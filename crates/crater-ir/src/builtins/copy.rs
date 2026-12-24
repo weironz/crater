@@ -13,6 +13,83 @@ use crate::verbs::*;
 ///
 /// 后果不是"权限差一点":redis-sentinel 要**重写自己的配置文件**,属主不对
 /// 就直接拒绝启动。而 crater 这边报的是成功 —— 又一个"文档承诺过但没实现"。
+/// 若声明了 `backup: true`，在覆盖前保留一份带时间戳的备份。
+pub(crate) fn maybe_backup_file(ctx: &dyn Ctx, dest: &str, args: &ResolvedArgs) -> Result<()> {
+    if !arg_bool(args, "backup").unwrap_or(false) {
+        return Ok(());
+    }
+    if ctx.is_windows() {
+        let p = crate::os_shell::ps_quote(dest);
+        run_ok(
+            ctx,
+            &format!(
+                "if (Test-Path -LiteralPath {p} -PathType Leaf) {{ \
+                   $ts = Get-Date -Format 'yyyyMMddHHmmss'; \
+                   Copy-Item -LiteralPath {p} -Destination ({p} + '.crater-bak.' + $ts) -Force \
+                 }}"
+            ),
+        )?;
+    } else {
+        let q = sh(dest);
+        run_ok(
+            ctx,
+            &format!("if [ -f {q} ]; then cp -p {q} \"$(printf '%s.crater-bak.%s' {q} \"$(date +%Y%m%d%H%M%S)\")\"; fi"),
+        )?;
+    }
+    Ok(())
+}
+
+/// 写文件前按需执行 `validate:` 语法校验（%s 替换为临时路径）与 `backup: true` 备份。
+pub(crate) fn write_validated_file(
+    ctx: &dyn Ctx,
+    dest: &str,
+    content: &str,
+    args: &ResolvedArgs,
+) -> Result<()> {
+    if let Some(validate_tpl) = arg_str_opt(args, "validate") {
+        let tok = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = if ctx.is_windows() {
+            format!("C:\\Windows\\Temp\\.crater-validate-{tok:x}")
+        } else {
+            format!("/tmp/.crater-validate-{tok:x}")
+        };
+        ctx.write_file(&tmp, content)?;
+        let quoted_tmp = if ctx.is_windows() {
+            crate::os_shell::ps_quote(&tmp)
+        } else {
+            sh(&tmp)
+        };
+        let check_cmd = if validate_tpl.contains("%s") {
+            validate_tpl.replace("%s", &quoted_tmp)
+        } else {
+            format!("{validate_tpl} {quoted_tmp}")
+        };
+        let res = ctx.run(&check_cmd);
+        let cleanup_cmd = if ctx.is_windows() {
+            format!(
+                "Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue",
+                crate::os_shell::ps_quote(&tmp)
+            )
+        } else {
+            format!("rm -f {}", sh(&tmp))
+        };
+        let _ = ctx.run(&cleanup_cmd);
+        let (code, out) = res?;
+        if code != 0 {
+            anyhow::bail!(
+                "validate 校验失败(exit {code},未覆盖 {dest}):{check_cmd}\n{}",
+                out.trim()
+            );
+        }
+    }
+    maybe_backup_file(ctx, dest, args)?;
+    ctx.write_file(dest, content)?;
+    Ok(())
+}
+
 pub(crate) fn apply_ownership(ctx: &dyn Ctx, path: &str, args: &ResolvedArgs) -> Result<()> {
     let owner = arg_str_opt(args, "owner");
     let group = arg_str_opt(args, "group");
@@ -151,17 +228,65 @@ impl ResourceType for Copy {
     fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _change: &Change) -> Result<Outcome> {
         let dest = arg_str(args, "dest")?;
         if let Some(content) = arg_str_opt(args, "content") {
-            ctx.write_file(dest, content)?;
+            write_validated_file(ctx, dest, content, args)?;
         } else if let Some(material) = arg_str_opt(args, "material") {
+            if let Some(validate_tpl) = arg_str_opt(args, "validate") {
+                let tok = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp = format!("/tmp/.crater-validate-{tok:x}");
+                ctx.place_material(material, &tmp)?;
+                let check_cmd = if validate_tpl.contains("%s") {
+                    validate_tpl.replace("%s", &sh(&tmp))
+                } else {
+                    format!("{validate_tpl} {}", sh(&tmp))
+                };
+                let res = ctx.run(&check_cmd);
+                let _ = ctx.run(&format!("rm -f {}", sh(&tmp)));
+                let (code, out) = res?;
+                if code != 0 {
+                    anyhow::bail!(
+                        "validate 校验失败(exit {code},未覆盖 {dest}):{check_cmd}\n{}",
+                        out.trim()
+                    );
+                }
+            }
+            maybe_backup_file(ctx, dest, args)?;
             ctx.place_material(material, dest)?;
         } else if let Some(src) = arg_str_opt(args, "src") {
+            if let Some(validate_tpl) = arg_str_opt(args, "validate") {
+                let tok = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp = format!("/tmp/.crater-validate-{tok:x}");
+                ctx.copy_local(src, &tmp)?;
+                let check_cmd = if validate_tpl.contains("%s") {
+                    validate_tpl.replace("%s", &sh(&tmp))
+                } else {
+                    format!("{validate_tpl} {}", sh(&tmp))
+                };
+                let res = ctx.run(&check_cmd);
+                let _ = ctx.run(&format!("rm -f {}", sh(&tmp)));
+                let (code, out) = res?;
+                if code != 0 {
+                    anyhow::bail!(
+                        "validate 校验失败(exit {code},未覆盖 {dest}):{check_cmd}\n{}",
+                        out.trim()
+                    );
+                }
+            }
+            maybe_backup_file(ctx, dest, args)?;
             ctx.copy_local(src, dest)?;
         } else {
             anyhow::bail!("copy 需要 content / src / material 之一");
         }
-        apply_ownership(ctx, dest, args)?;
-        if let Some(mode) = arg_str_opt(args, "mode") {
-            run_ok(ctx, &format!("chmod {} {}", sh(mode), sh(dest)))?;
+        if !ctx.is_windows() {
+            apply_ownership(ctx, dest, args)?;
+            if let Some(mode) = arg_str_opt(args, "mode") {
+                run_ok(ctx, &format!("chmod {} {}", sh(mode), sh(dest)))?;
+            }
         }
         Ok(Outcome::Changed)
     }
@@ -170,7 +295,18 @@ impl ResourceType for Copy {
         if !obs.present {
             return Ok(Outcome::Ok);
         }
-        run_ok(ctx, &format!("rm -f {}", sh(arg_str(args, "dest")?)))?;
+        let dest = arg_str(args, "dest")?;
+        if ctx.is_windows() {
+            run_ok(
+                ctx,
+                &format!(
+                    "Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue",
+                    crate::os_shell::ps_quote(dest)
+                ),
+            )?;
+        } else {
+            run_ok(ctx, &format!("rm -f {}", sh(dest)))?;
+        }
         Ok(Outcome::Changed)
     }
 }

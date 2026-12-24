@@ -122,6 +122,10 @@ pub struct Scope {
     /// `None` = 这个上下文探不了(lint、单测、构建期烘焙)。那时探针函数
     /// 会**明确报错**而不是返回一个编出来的值:说不清就说不清。
     pub prober: Option<Prober>,
+    /// 仅包含带有这些标签之一的资源(空 = 不过滤)。
+    pub include_tags: Vec<String>,
+    /// 跳过带有这些标签之一的资源。
+    pub exclude_tags: Vec<String>,
 }
 
 impl std::fmt::Debug for Scope {

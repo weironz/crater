@@ -1409,3 +1409,322 @@ mod kernel_cmdline_tests {
         assert_eq!(diff, Change::Ok);
     }
 }
+
+// ================================================================ limits
+
+/// `limits` —— `/etc/security/limits.d/<name>.conf` 系统资源限制。
+pub struct Limits;
+
+fn limits_path(args: &ResolvedArgs) -> Result<String> {
+    let name = arg_str(args, "name")?;
+    let file = if name.ends_with(".conf") {
+        name.to_string()
+    } else {
+        format!("{name}.conf")
+    };
+    Ok(format!("/etc/security/limits.d/{file}"))
+}
+
+fn render_limits_content(args: &ResolvedArgs) -> String {
+    let mut lines = Vec::new();
+    if let Some(crate::eval::Yaml::Sequence(rules)) = args.get("rules") {
+        for r in rules {
+            let s = crate::eval::scalar_to_string(r);
+            if !s.trim().is_empty() {
+                lines.push(s.trim().to_string());
+            }
+        }
+    }
+    if lines.is_empty() {
+        let domain = arg_str_opt(args, "domain").unwrap_or("*");
+        let kind = arg_str_opt(args, "type").unwrap_or("-");
+        let item = arg_str_opt(args, "item").unwrap_or_default();
+        let value = args
+            .get("value")
+            .map(crate::eval::scalar_to_string)
+            .unwrap_or_default();
+        if !item.is_empty() && !value.is_empty() {
+            lines.push(format!("{domain} {kind} {item} {value}"));
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+impl ResourceType for Limits {
+    fn name(&self) -> &'static str {
+        "limits"
+    }
+    fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
+        let path = limits_path(args)?;
+        let (code, out) = ctx.probe(&format!("cat {} 2>/dev/null", sh(&path)))?;
+        if code != 0 {
+            return Ok(Observed::absent());
+        }
+        Ok(Observed::present([(
+            "sha256",
+            crate::builtins::copy::sha256_hex(&out),
+        )]))
+    }
+    fn diff(&self, input: &DiffInput) -> Change {
+        let want_present = arg_str_opt(input.args, "state").unwrap_or("present") != "absent";
+        if !want_present {
+            return if input.observed.present {
+                Change::Destroy
+            } else {
+                Change::Ok
+            };
+        }
+        let body = render_limits_content(input.args);
+        if !input.observed.present {
+            return Change::Create(vec![FieldDiff::set("limits", body.trim())]);
+        }
+        let want = crate::builtins::copy::sha256_hex(&body);
+        if input.observed.get("sha256") == Some(want.as_str()) {
+            Change::Ok
+        } else {
+            Change::Update(vec![FieldDiff::set("limits", body.trim())])
+        }
+    }
+    fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _c: &Change) -> Result<Outcome> {
+        let path = limits_path(args)?;
+        if arg_str_opt(args, "state").unwrap_or("present") == "absent" {
+            run_ok(ctx, &format!("rm -f {}", sh(&path)))?;
+            return Ok(Outcome::Changed);
+        }
+        run_ok(ctx, "mkdir -p /etc/security/limits.d")?;
+        ctx.write_file(&path, &render_limits_content(args))?;
+        Ok(Outcome::Changed)
+    }
+    fn destroy(&self, ctx: &dyn Ctx, args: &ResolvedArgs, obs: &Observed) -> Result<Outcome> {
+        if !obs.present {
+            return Ok(Outcome::Ok);
+        }
+        run_ok(ctx, &format!("rm -f {}", sh(&limits_path(args)?)))?;
+        Ok(Outcome::Changed)
+    }
+}
+
+// ================================================================ modprobe_opts
+
+/// `modprobe_opts` —— `/etc/modprobe.d/<name>.conf` 内核模块选项与黑名单。
+pub struct ModprobeOpts;
+
+fn modprobe_path(args: &ResolvedArgs) -> Result<String> {
+    let name = arg_str(args, "name")?;
+    let file = if name.ends_with(".conf") {
+        name.to_string()
+    } else {
+        format!("{name}.conf")
+    };
+    Ok(format!("/etc/modprobe.d/{file}"))
+}
+
+fn render_modprobe_content(args: &ResolvedArgs) -> String {
+    let mut lines = Vec::new();
+    if let Some(crate::eval::Yaml::Sequence(bl)) = args.get("blacklist") {
+        for m in bl {
+            let s = crate::eval::scalar_to_string(m);
+            let t = s.trim();
+            if !t.is_empty() {
+                lines.push(format!("blacklist {t}"));
+            }
+        }
+    }
+    if let Some(crate::eval::Yaml::Sequence(opts)) = args.get("options") {
+        for o in opts {
+            let s = crate::eval::scalar_to_string(o);
+            let t = s.trim();
+            if !t.is_empty() {
+                if t.starts_with("options ") {
+                    lines.push(t.to_string());
+                } else {
+                    lines.push(format!("options {t}"));
+                }
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+impl ResourceType for ModprobeOpts {
+    fn name(&self) -> &'static str {
+        "modprobe_opts"
+    }
+    fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
+        let path = modprobe_path(args)?;
+        let (code, out) = ctx.probe(&format!("cat {} 2>/dev/null", sh(&path)))?;
+        if code != 0 {
+            return Ok(Observed::absent());
+        }
+        Ok(Observed::present([(
+            "sha256",
+            crate::builtins::copy::sha256_hex(&out),
+        )]))
+    }
+    fn diff(&self, input: &DiffInput) -> Change {
+        let want_present = arg_str_opt(input.args, "state").unwrap_or("present") != "absent";
+        if !want_present {
+            return if input.observed.present {
+                Change::Destroy
+            } else {
+                Change::Ok
+            };
+        }
+        let body = render_modprobe_content(input.args);
+        if !input.observed.present {
+            return Change::Create(vec![FieldDiff::set("modprobe", body.trim())]);
+        }
+        let want = crate::builtins::copy::sha256_hex(&body);
+        if input.observed.get("sha256") == Some(want.as_str()) {
+            Change::Ok
+        } else {
+            Change::Update(vec![FieldDiff::set("modprobe", body.trim())])
+        }
+    }
+    fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _c: &Change) -> Result<Outcome> {
+        let path = modprobe_path(args)?;
+        if arg_str_opt(args, "state").unwrap_or("present") == "absent" {
+            run_ok(ctx, &format!("rm -f {}", sh(&path)))?;
+            return Ok(Outcome::Changed);
+        }
+        run_ok(ctx, "mkdir -p /etc/modprobe.d")?;
+        ctx.write_file(&path, &render_modprobe_content(args))?;
+        Ok(Outcome::Changed)
+    }
+    fn destroy(&self, ctx: &dyn Ctx, args: &ResolvedArgs, obs: &Observed) -> Result<Outcome> {
+        if !obs.present {
+            return Ok(Outcome::Ok);
+        }
+        run_ok(ctx, &format!("rm -f {}", sh(&modprobe_path(args)?)))?;
+        Ok(Outcome::Changed)
+    }
+}
+
+// ================================================================ reboot
+
+/// `reboot` —— 触发目标机重启并通过控制端轮询 `boot_id` 变化等待 SSH 恢复。
+pub struct Reboot;
+
+impl ResourceType for Reboot {
+    fn name(&self) -> &'static str {
+        "reboot"
+    }
+    fn retire_note(&self) -> Option<&'static str> {
+        Some("重启没有逆操作")
+    }
+    fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
+        if arg_bool(args, "when_reboot_required").unwrap_or(false) {
+            let (code, _) = ctx.probe(
+                "test -f /var/run/reboot-required || (command -v needs-restarting >/dev/null 2>&1 && ! needs-restarting -r >/dev/null 2>&1)",
+            )?;
+            return Ok(Observed::present([(
+                "reboot_needed",
+                (code == 0).to_string(),
+            )]));
+        }
+        Ok(Observed::present([("reboot_needed", "true".into())]))
+    }
+    fn diff(&self, input: &DiffInput) -> Change {
+        let conditional = arg_bool(input.args, "when_reboot_required").unwrap_or(false);
+        if conditional {
+            let marker = input.observed.get("reboot_needed") == Some("true");
+            if !marker && !input.upstream_changed {
+                return Change::Ok;
+            }
+        }
+        let timeout = input
+            .args
+            .get("timeout")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(300);
+        Change::Update(vec![FieldDiff::set(
+            "reboot",
+            format!("重启并等待恢复(timeout={timeout}s)"),
+        )])
+    }
+    fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _c: &Change) -> Result<Outcome> {
+        let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(300);
+        let cmd = arg_str_opt(args, "cmd");
+        ctx.reboot_and_wait(timeout, cmd)?;
+        Ok(Outcome::Changed)
+    }
+    fn destroy(&self, _ctx: &dyn Ctx, _args: &ResolvedArgs, _obs: &Observed) -> Result<Outcome> {
+        Ok(Outcome::Ok)
+    }
+}
+
+#[cfg(test)]
+mod extra_host_tests {
+    use super::*;
+    use crate::ctx::FakeCtx;
+
+    #[test]
+    fn limits_and_modprobe_opts_write_idempotent_dropins() {
+        let ctx = FakeCtx::new().on("mkdir -p", 0, "");
+        let mut la = ResolvedArgs::new();
+        la.insert("name".into(), crate::eval::Yaml::from("99-nofile"));
+        la.insert(
+            "rules".into(),
+            serde_yaml::from_str("[\"* soft nofile 1048576\", \"* hard nofile 1048576\"]").unwrap(),
+        );
+        Limits.apply(&ctx, &la, &Change::Create(vec![])).unwrap();
+        let body = ctx
+            .written_file("/etc/security/limits.d/99-nofile.conf")
+            .unwrap();
+        assert!(body.contains("* hard nofile 1048576"));
+
+        let mut ma = ResolvedArgs::new();
+        ma.insert("name".into(), crate::eval::Yaml::from("gpu"));
+        ma.insert(
+            "blacklist".into(),
+            serde_yaml::from_str("[nouveau]").unwrap(),
+        );
+        ma.insert(
+            "options".into(),
+            serde_yaml::from_str("[\"vfio-pci ids=10de:2684\"]").unwrap(),
+        );
+        ModprobeOpts
+            .apply(&ctx, &ma, &Change::Create(vec![]))
+            .unwrap();
+        let mbody = ctx.written_file("/etc/modprobe.d/gpu.conf").unwrap();
+        assert_eq!(mbody, "blacklist nouveau\noptions vfio-pci ids=10de:2684\n");
+    }
+
+    #[test]
+    fn reboot_honors_when_reboot_required_and_calls_ctx_reboot_and_wait() {
+        let ctx = FakeCtx::new().on("reboot-required", 1, "");
+        let mut a = ResolvedArgs::new();
+        a.insert("when_reboot_required".into(), crate::eval::Yaml::from(true));
+        a.insert("timeout".into(), crate::eval::Yaml::from(180i64));
+        let obs = Reboot.observe(&ctx, &a).unwrap();
+        assert_eq!(
+            Reboot.diff(&DiffInput {
+                args: &a,
+                observed: &obs,
+                upstream_changed: false,
+            }),
+            Change::Ok
+        );
+        assert!(matches!(
+            Reboot.diff(&DiffInput {
+                args: &a,
+                observed: &obs,
+                upstream_changed: true,
+            }),
+            Change::Update(_)
+        ));
+        Reboot.apply(&ctx, &a, &Change::Update(vec![])).unwrap();
+        assert!(ctx
+            .calls()
+            .iter()
+            .any(|c| c.text().contains("reboot_and_wait timeout=180")));
+    }
+}

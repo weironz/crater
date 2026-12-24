@@ -22,7 +22,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// 资源条目允许的步骤关键字(其余 key 视为模块名)。
-const RESOURCE_KEYWORDS: &[&str] = &["id", "name", "target", "when", "each", "deps", "no_log"];
+const RESOURCE_KEYWORDS: &[&str] = &[
+    "id",
+    "name",
+    "target",
+    "when",
+    "each",
+    "deps",
+    "tags",
+    "retries",
+    "retry_delay",
+    "no_log",
+];
 /// procedure 步骤额外允许的关键字。
 const STEP_KEYWORDS: &[&str] = &[
     "id", "name", "target", "when", "each", "deps", "exports", "strategy", "no_log",
@@ -497,6 +508,9 @@ struct Common {
     when: Option<CelExpr>,
     each: Option<Each>,
     deps: Vec<String>,
+    tags: Vec<String>,
+    retries: u32,
+    retry_delay: u64,
     no_log: bool,
 }
 
@@ -532,6 +546,18 @@ fn parse_common(kw: &BTreeMap<String, &Y>, cast: &Cast) -> Result<Common> {
         .and_then(|v| v.as_sequence())
         .map(|s| s.iter().map(scalar_to_string).collect())
         .unwrap_or_default();
+    let tags = match kw.get("tags") {
+        Some(Y::Sequence(s)) => s.iter().map(scalar_to_string).collect(),
+        Some(Y::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let retries = kw.get("retries").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let retry_delay = kw.get("retry_delay").and_then(|v| v.as_u64()).unwrap_or(2);
     let no_log = match kw.get("no_log") {
         Some(v) => v
             .as_bool()
@@ -545,6 +571,9 @@ fn parse_common(kw: &BTreeMap<String, &Y>, cast: &Cast) -> Result<Common> {
         when,
         each,
         deps,
+        tags,
+        retries,
+        retry_delay,
         no_log,
     })
 }
@@ -579,6 +608,9 @@ fn parse_resources(v: Option<&Y>, cast: &Cast) -> Result<Vec<ResourceDecl>> {
             when: c.when,
             each: c.each,
             deps: c.deps,
+            tags: c.tags,
+            retries: c.retries,
+            retry_delay: c.retry_delay,
             no_log: c.no_log,
             line: Some(i),
         });

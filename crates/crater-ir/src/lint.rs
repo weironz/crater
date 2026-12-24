@@ -175,6 +175,7 @@ pub fn lint(bp: &Blueprint) -> Vec<Diagnostic> {
     }
 
     // ---- 资源 ----
+    let resource_ids: BTreeSet<&str> = bp.resources.iter().map(|r| r.id.as_str()).collect();
     for r in &bp.resources {
         let at = format!("resources.{}", r.id);
         lint_type_and_args(
@@ -198,6 +199,66 @@ pub fn lint(bp: &Blueprint) -> Vec<Diagnostic> {
             &param_names,
             &mut push,
         );
+        for dep in &r.deps {
+            if dep == &r.id {
+                push(
+                    Severity::Error,
+                    at.clone(),
+                    r.line,
+                    format!("`deps:` 不能依赖自身 `{dep}`"),
+                );
+            } else if !resource_ids.contains(dep.as_str()) {
+                push(
+                    Severity::Error,
+                    at.clone(),
+                    r.line,
+                    format!("`deps:` 引用了不存在的资源 id `{dep}`"),
+                );
+            }
+        }
+    }
+    // 检查 `deps:` 循环依赖
+    {
+        let dep_map: std::collections::BTreeMap<&str, &[String]> = bp
+            .resources
+            .iter()
+            .map(|r| (r.id.as_str(), r.deps.as_slice()))
+            .collect();
+        let mut color: std::collections::BTreeMap<&str, u8> = std::collections::BTreeMap::new();
+        fn has_cycle<'a>(
+            u: &'a str,
+            dep_map: &std::collections::BTreeMap<&'a str, &'a [String]>,
+            color: &mut std::collections::BTreeMap<&'a str, u8>,
+        ) -> bool {
+            color.insert(u, 1);
+            if let Some(deps) = dep_map.get(u) {
+                for d in *deps {
+                    match color.get(d.as_str()).copied().unwrap_or(0) {
+                        1 => return true,
+                        0 if dep_map.contains_key(d.as_str())
+                            && has_cycle(d.as_str(), dep_map, color) =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            color.insert(u, 2);
+            false
+        }
+        for r in &bp.resources {
+            if color.get(r.id.as_str()).copied().unwrap_or(0) == 0
+                && has_cycle(r.id.as_str(), &dep_map, &mut color)
+            {
+                push(
+                    Severity::Error,
+                    format!("resources.{}", r.id),
+                    r.line,
+                    format!("`deps:` 存在循环依赖(涉及 `{}`)", r.id),
+                );
+            }
+        }
     }
 
     // ---- 自定义类型:apply/destroy/upgrade 必须指向真实存在的 procedure ----

@@ -85,8 +85,14 @@ pub struct ResourceDecl {
     pub when: Option<CelExpr>,
     /// 循环展开;项进 `item` 作用域。
     pub each: Option<Each>,
-    /// 显式依赖。默认按**声明顺序**建边,这里只用于跨序/并行优化(进阶用法)。
+    /// 显式依赖。声明时按依赖图排序并精准传播 `upstream_changed`。
     pub deps: Vec<String>,
+    /// 资源标签(用于 CLI `--tags` / `--skip-tags` 按分类筛选执行)。
+    pub tags: Vec<String>,
+    /// 失败后重试次数(0 = 不重试)。
+    pub retries: u32,
+    /// 重试间隔秒数(默认 2 秒)。
+    pub retry_delay: u64,
     /// 脱敏开关:为 true 时不在计划差异、错误详情或事件流中输出参数/命令/标准输出。
     pub no_log: bool,
     /// 源码行号(诊断用)。

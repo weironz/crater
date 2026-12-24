@@ -27,7 +27,11 @@ impl ResourceType for Fetch {
     fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
         let src = arg_str(args, "src")?;
         let dest = arg_str(args, "dest")?;
-        let cmd = format!("test -f {s} && sha256sum {s} | cut -d' ' -f1", s = sh(src));
+        let cmd = if ctx.is_windows() {
+            crate::os_shell::ps_copy_sha256_probe(src)
+        } else {
+            format!("test -f {s} && sha256sum {s} | cut -d' ' -f1", s = sh(src))
+        };
         let (code, out) = ctx.probe(&cmd)?;
         if code != 0 {
             return Ok(Observed::absent());
@@ -80,7 +84,12 @@ impl ResourceType for Fetch {
 
         let verify = arg_bool(args, "verify").unwrap_or(true);
         if verify {
-            let (code, out) = ctx.probe(&format!("sha256sum {} | cut -d' ' -f1", sh(src)))?;
+            let probe_cmd = if ctx.is_windows() {
+                crate::os_shell::ps_copy_sha256_probe(src)
+            } else {
+                format!("sha256sum {} | cut -d' ' -f1", sh(src))
+            };
+            let (code, out) = ctx.probe(&probe_cmd)?;
             let remote_sha = out.lines().next().unwrap_or_default().trim();
             if code == 0 && !remote_sha.is_empty() {
                 let local_sha = sha256_file(dest_path)?;

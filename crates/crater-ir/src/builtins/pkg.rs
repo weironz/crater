@@ -30,23 +30,77 @@ impl ResourceType for Package {
                 missing.push(p.clone());
             }
         }
-        // `declared` 让退役能判断"是不是全都已经卸干净了"。
-        // 不能改用 present=false 表达 —— 那个布尔在 diff 里另有含义
-        // (「没有适配本机 family 的包名」),混用会让安装路径失灵。
-        Ok(Observed::present([
+        let mut obs = Observed::present([
             ("missing", missing.join(",")),
             ("declared", pkgs.len().to_string()),
-        ]))
+        ]);
+        if arg_bool(args, "hold").is_some() {
+            let mut unheld = Vec::new();
+            let mut held = Vec::new();
+            for p in &pkgs {
+                let (code, _) = ctx.probe(&format!(
+                    "if command -v apt-mark >/dev/null 2>&1; then apt-mark showhold | grep -qxF {p}; \
+                     elif command -v dnf >/dev/null 2>&1; then dnf versionlock list 2>/dev/null | grep -qF {p}; \
+                     else exit 1; fi",
+                    p = sh(p)
+                ))?;
+                if code == 0 {
+                    held.push(p.clone());
+                } else {
+                    unheld.push(p.clone());
+                }
+            }
+            obs.fields.insert("held".into(), held.join(","));
+            obs.fields.insert("unheld".into(), unheld.join(","));
+        }
+        Ok(obs)
     }
     fn diff(&self, input: &DiffInput) -> Change {
         if !input.observed.present {
             return Change::Unknown("未针对本机 family 声明包名".into());
         }
+        let state = arg_str_opt(input.args, "state").unwrap_or("present");
         let missing = input.observed.get("missing").unwrap_or_default();
-        if missing.is_empty() {
+        if state == "absent" {
+            let declared: usize = input
+                .observed
+                .get("declared")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let missing_n = if missing.is_empty() {
+                0
+            } else {
+                missing.split(',').count()
+            };
+            return if declared > 0 && missing_n >= declared {
+                Change::Ok
+            } else {
+                Change::Destroy
+            };
+        }
+        let mut fields = Vec::new();
+        if !missing.is_empty() {
+            fields.push(FieldDiff::set("install", missing));
+        } else if state == "latest" {
+            fields.push(FieldDiff::set("upgrade", "latest"));
+        }
+        if let Some(want_hold) = arg_bool(input.args, "hold") {
+            if want_hold {
+                let unheld = input.observed.get("unheld").unwrap_or_default();
+                if !unheld.is_empty() {
+                    fields.push(FieldDiff::set("hold", unheld));
+                }
+            } else {
+                let held = input.observed.get("held").unwrap_or_default();
+                if !held.is_empty() {
+                    fields.push(FieldDiff::set("unhold", held));
+                }
+            }
+        }
+        if fields.is_empty() {
             Change::Ok
         } else {
-            Change::Update(vec![FieldDiff::set("install", missing)])
+            Change::Update(fields)
         }
     }
     fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _c: &Change) -> Result<Outcome> {
@@ -54,42 +108,46 @@ impl ResourceType for Package {
         if pkgs.is_empty() {
             anyhow::bail!("package:没有适配本机 family 的包名");
         }
-        // 有 `material:` → 包文件就在闭包里,推过去用本地文件装(D-132)。
-        // 断网现场的唯一装法;有网时它同样成立,而且**更确定** —— 装的是烤
-        // 闭包时那一刻的版本,不是执行时上游恰好给出的版本。
+        let state = arg_str_opt(args, "state").unwrap_or("present");
+        if state == "absent" {
+            run_ok(ctx, &pkg_cmd(false, &pkgs))?;
+            return Ok(Outcome::Changed);
+        }
         if let Some(name) = arg_str_opt(args, "material") {
             let dir = "/tmp/crater-ospkg";
             ctx.place_material(name, dir)?;
             let cmd = local_pkg_cmd(dir);
             let (code, out) = ctx.run(&cmd)?;
-            // 无论成败都清掉:几十兆的包文件留在 /tmp 里,几次部署就把磁盘吃光,
-            // 而那时的表现是**别的**东西失败。
             let _ = ctx.run(&format!("rm -rf {}", sh(dir)));
             if code != 0 {
                 anyhow::bail!("从闭包装包失败(exit {code}):{}", out.trim());
             }
-            return Ok(Outcome::Changed);
+        } else {
+            if state == "latest" {
+                run_ok(ctx, refresh_cmd())?;
+            }
+            let install_cmd = if state == "latest" {
+                pkg_latest_cmd(&pkgs)
+            } else {
+                pkg_cmd(true, &pkgs)
+            };
+            let (code, out) = ctx.run(&install_cmd)?;
+            if code != 0 {
+                run_ok(ctx, refresh_cmd())?;
+                let (code2, out2) = ctx.run(&install_cmd)?;
+                if code2 != 0 {
+                    anyhow::bail!(
+                        "装包失败(刷新索引后重试仍失败,exit {code2}):{}\n\
+                         首次失败输出:\n{}\n重试输出:\n{}",
+                        pkgs.join(" "),
+                        out.trim(),
+                        out2.trim()
+                    );
+                }
+            }
         }
-        // 索引比仓库旧时,apt 会去抓已被归档取代的 .deb 版本,得到 404 而不是
-        // "包不存在"。这类失败**刷新索引就能好**,而且极其常见(任何开机久了
-        // 或从旧快照恢复的机器都会碰上)。
-        //
-        // 刷新不做在前面:那会给每次 apply 都加上几十秒的固定成本,而绝大多数
-        // 运行里包本就装好、根本不会走到这里。失败后重试一次是更划算的交换。
-        let (code, out) = ctx.run(&pkg_cmd(true, &pkgs))?;
-        if code == 0 {
-            return Ok(Outcome::Changed);
-        }
-        run_ok(ctx, refresh_cmd())?;
-        let (code2, out2) = ctx.run(&pkg_cmd(true, &pkgs))?;
-        if code2 != 0 {
-            anyhow::bail!(
-                "装包失败(刷新索引后重试仍失败,exit {code2}):{}\n\
-                 首次失败输出:\n{}\n重试输出:\n{}",
-                pkgs.join(" "),
-                out.trim(),
-                out2.trim()
-            );
+        if let Some(want_hold) = arg_bool(args, "hold") {
+            run_ok(ctx, &pkg_hold_cmd(want_hold, &pkgs))?;
         }
         Ok(Outcome::Changed)
     }
@@ -150,6 +208,32 @@ fn local_pkg_cmd(dir: &str) -> String {
            || DEBIAN_FRONTEND=noninteractive dpkg -i ./*.deb; \
          elif command -v dnf >/dev/null 2>&1; then dnf install -y ./*.rpm; \
          else yum install -y ./*.rpm; fi"
+    )
+}
+
+fn pkg_latest_cmd(pkgs: &[String]) -> String {
+    let list = pkgs.iter().map(|p| sh(p)).collect::<Vec<_>>().join(" ");
+    format!(
+        "if command -v apt-get >/dev/null 2>&1; then \
+           DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --only-upgrade {list} \
+           || DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y {list}; \
+         elif command -v dnf >/dev/null 2>&1; then dnf upgrade -y {list} || dnf install -y {list}; \
+         else yum update -y {list} || yum install -y {list}; fi"
+    )
+}
+
+fn pkg_hold_cmd(hold: bool, pkgs: &[String]) -> String {
+    let list = pkgs.iter().map(|p| sh(p)).collect::<Vec<_>>().join(" ");
+    let (apt_op, dnf_op) = if hold {
+        ("hold", "add")
+    } else {
+        ("unhold", "delete")
+    };
+    format!(
+        "if command -v apt-mark >/dev/null 2>&1; then apt-mark {apt_op} {list}; \
+         elif command -v dnf >/dev/null 2>&1; then dnf versionlock {dnf_op} {list}; \
+         elif command -v yum >/dev/null 2>&1; then yum versionlock {dnf_op} {list}; \
+         else exit 0; fi"
     )
 }
 
@@ -387,7 +471,12 @@ impl ResourceType for Wait {
         Some("等待没有逆操作")
     }
     fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
-        let (code, _) = ctx.probe(&wait_probe(args))?;
+        let cmd = if ctx.is_windows() {
+            ps_wait_probe(args)
+        } else {
+            wait_probe(args)
+        };
+        let (code, _) = ctx.probe(&cmd)?;
         Ok(Observed::present([("satisfied", (code == 0).to_string())]))
     }
     fn diff(&self, input: &DiffInput) -> Change {
@@ -406,6 +495,24 @@ impl ResourceType for Wait {
         let timeout = args.get("timeout").and_then(Yaml::as_u64).unwrap_or(30);
         let delay = args.get("delay").and_then(Yaml::as_u64).unwrap_or(0);
         let want_positive = !matches!(arg_str_opt(args, "state"), Some("stopped") | Some("absent"));
+        if ctx.is_windows() {
+            let probe = ps_wait_probe_expr(args);
+            let cond = if want_positive {
+                probe
+            } else {
+                format!("-not ({probe})")
+            };
+            let cmd = format!(
+                "if ({delay} -gt 0) {{ Start-Sleep -Seconds {delay} }}; \
+                 for ($i = 0; $i -lt {timeout}; $i++) {{ \
+                   if ({cond}) {{ exit 0 }}; \
+                   Start-Sleep -Seconds 1 \
+                 }}; \
+                 Write-Error 'wait timed out after {timeout}s'; exit 1"
+            );
+            run_ok(ctx, &cmd)?;
+            return Ok(Outcome::Ok);
+        }
         let probe = wait_probe(args);
         let neg = if want_positive { "" } else { "! " };
         let cmd = format!(
@@ -419,6 +526,27 @@ impl ResourceType for Wait {
     fn destroy(&self, _c: &dyn Ctx, _a: &ResolvedArgs, _o: &Observed) -> Result<Outcome> {
         Ok(Outcome::Ok)
     }
+}
+
+fn ps_wait_probe_expr(args: &ResolvedArgs) -> String {
+    if let Some(path) = arg_str_opt(args, "path") {
+        return format!("Test-Path -LiteralPath {}", crate::os_shell::ps_quote(path));
+    }
+    let port = args
+        .get("port")
+        .map(crate::eval::scalar_to_string)
+        .unwrap_or_default();
+    let host = crate::os_shell::ps_quote(arg_str_opt(args, "host").unwrap_or("127.0.0.1"));
+    format!(
+        "$(try {{ $c = New-Object System.Net.Sockets.TcpClient; $ar = $c.BeginConnect({host}, {port}, $null, $null); $ok = $ar.AsyncWaitHandle.WaitOne(1500, $false) -and $c.Connected; $c.Close(); $ok }} catch {{ $false }})"
+    )
+}
+
+fn ps_wait_probe(args: &ResolvedArgs) -> String {
+    format!(
+        "if ({}) {{ exit 0 }} else {{ exit 1 }}",
+        ps_wait_probe_expr(args)
+    )
 }
 
 fn wait_probe(args: &ResolvedArgs) -> String {
@@ -532,6 +660,26 @@ impl ResourceType for Shell {
             };
             with_env(args, &full)
         };
+
+        if let Some(rollback_cmd) = arg_str_opt(args, "rollback_cmd") {
+            let confirm_secs = args
+                .get("confirm_timeout")
+                .and_then(Yaml::as_u64)
+                .unwrap_or(60);
+            let verify_secs = args
+                .get("verify_timeout")
+                .and_then(Yaml::as_u64)
+                .unwrap_or(30);
+            let verify_cmd = arg_str_opt(args, "verify_cmd");
+            ctx.commit_confirmed(
+                &command,
+                rollback_cmd,
+                confirm_secs,
+                verify_secs,
+                verify_cmd,
+            )?;
+            return Ok(Outcome::Changed);
+        }
 
         let (code, out) =
             if let Some(timeout) = args.get("async").and_then(Yaml::as_u64).filter(|&t| t > 0) {

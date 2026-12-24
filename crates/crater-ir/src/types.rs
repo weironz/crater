@@ -221,6 +221,8 @@ pub static BUILTINS: &[BuiltinType] = &[
         f!("mode", Mode, opt, "权限,带引号八进制"),
         f!("owner", Str, opt, "属主"),
         f!("group", Str, opt, "属组"),
+        f!("validate", Str, opt, "落盘前语法校验命令(%s 替换为临时文件路径,退出 0 才覆盖目标)"),
+        f!("backup", Bool, opt, "覆盖前保留带时间戳备份文件,默认 false"),
     ], note: "三种来源恰择其一。用 material 或 src 时,控制端可算 sha256 实现内容寻址比对,\
               大文件通过流式 SFTP 分块传输不占整份内存。",
       see: ["fetch", "template", "file"]),
@@ -235,10 +237,13 @@ pub static BUILTINS: &[BuiltinType] = &[
     t!("template", Resource, "渲染一份模板物料到目标路径(纯替换,无条件无循环)", [
         f!("dest", Path, req, "目标路径"),
         f!("material", Material, one_of "来源", "作为模板的物料名"),
-        f!("src", Path, one_of "来源", "控制端模板文件"),
+        f!("src", Path, one_of "来源", "控制端模板文件(相对 blueprint 目录或绝对路径)"),
+        f!("content", Str, one_of "来源", "内联模板文本"),
         f!("mode", Mode, opt, "权限,带引号八进制"),
         f!("owner", Str, opt, "属主"),
         f!("group", Str, opt, "属组"),
+        f!("validate", Str, opt, "落盘前语法校验命令(%s 替换为临时文件路径,退出 0 才覆盖目标)"),
+        f!("backup", Bool, opt, "覆盖前保留带时间戳备份文件,默认 false"),
     ], note: "模板只做替换 —— 条件与循环是藏逻辑的第一现场,一律不支持。\
               需要结构化生成请用 file 的键值形式或 each:。",
       see: ["copy"]),
@@ -248,6 +253,8 @@ pub static BUILTINS: &[BuiltinType] = &[
         f!("regexp", Str, opt, "匹配待替换行的正则;不写则按整行字面匹配"),
         f!("state", enum ["present", "absent"], Optional, "默认 present"),
         f!("create", Bool, opt, "文件不存在时是否创建,默认 false"),
+        f!("validate", Str, opt, "落盘前语法校验命令(%s 替换为临时文件路径,退出 0 才覆盖目标)"),
+        f!("backup", Bool, opt, "覆盖前保留带时间戳备份文件,默认 false"),
     ], note: "退役时只删这一行,不删整个文件 —— 那往往是别人的文件。"),
     t!("unarchive", Resource, "把归档展开到目标目录", [
         f!("to", Path, req, "展开到哪个目录"),
@@ -275,6 +282,8 @@ pub static BUILTINS: &[BuiltinType] = &[
         f!("dropins", List, opt, "额外落到 <name>.service.d/ 的物料名"),
         f!("wanted_by", Str, opt, "[Install] WantedBy,默认 multi-user.target"),
         f!("type", Str, opt, "[Service] Type"),
+        f!("validate", Str, opt, "落盘前语法校验命令(%s 替换为临时文件路径,退出 0 才覆盖目标)"),
+        f!("backup", Bool, opt, "覆盖前保留带时间戳备份文件,默认 false"),
     ], note: "字段化而非 copy 一坨 INI:能说出\"只有 ExecStart 变了\",\
               且只比对我们写的那几项 —— 目标机上别人手加的 MemoryMax= 不算漂移。",
       see: ["service"]),
@@ -325,6 +334,26 @@ pub static BUILTINS: &[BuiltinType] = &[
         f!("grub_file", Path, opt, "GRUB 默认配置文件路径,默认 /etc/default/grub"),
     ], free: "params",
       note: "observe 同时对比 GRUB 配置文件与 /proc/cmdline;配置已就位但内核尚未重启生效时标注 reboot_required=true。"),
+    t!("limits", Resource, "系统资源限制(/etc/security/limits.d/<name>.conf)", [
+        f!("name", Str, req, "配置文件名标识(不含 .conf 后缀)"),
+        f!("rules", List, opt, "规则行列表,如 [\"* soft nofile 1048576\", \"* hard nofile 1048576\"]"),
+        f!("domain", Str, opt, "单条规则作用域(如 * / root / @group)"),
+        f!("type", Str, opt, "单条规则类型(soft / hard / -)"),
+        f!("item", Str, opt, "单条规则项(nofile / nproc / memlock)"),
+        f!("value", Str, opt, "单条规则值(如 1048576 / unlimited)"),
+        f!("state", enum ["present", "absent"], Optional, "默认 present"),
+    ], see: ["sysctl"]),
+    t!("modprobe_opts", Resource, "内核模块选项与黑名单(/etc/modprobe.d/<name>.conf)", [
+        f!("name", Str, req, "配置文件名标识(不含 .conf 后缀)"),
+        f!("options", List, opt, "options 行列表,如 [\"vfio-pci ids=10de:2684\"]"),
+        f!("blacklist", List, opt, "黑名单模块列表,如 [nouveau]"),
+        f!("state", enum ["present", "absent"], Optional, "默认 present"),
+    ], see: ["kernel_modules", "kernel_cmdline"]),
+    t!("reboot", Procedural, "触发目标机重启并等待 boot_id 变化及 SSH 恢复", [
+        f!("timeout", Int, opt, "等待恢复超时秒数,默认 300"),
+        f!("cmd", Str, opt, "可选自定义重启命令"),
+        f!("when_reboot_required", Bool, opt, "为 true 时仅在上游变更或存在重启标记时才重启,默认 false"),
+    ], note: "通过 Ctx::reboot_and_wait 经控制端轮询新连接并校验 boot_id 变化。"),
     t!("sysctl", Resource, "内核参数", [
         f!("set", Map, one_of "来源", "键值表,如 {net.ipv4.ip_forward: 1}"),
         f!("from_material", Material, one_of "来源", "整份 sysctl 配置来自物料"),
@@ -384,7 +413,13 @@ pub static BUILTINS: &[BuiltinType] = &[
         [
             f!("packages", Map, one_of "来源", "按 family 的包名表 {debian: [...], rhel: [...]}"),
             f!("material", Material, one_of "来源", "os_package 类物料(离线闭包)"),
-            f!("state", enum ["present", "absent"], Optional, "默认 present"),
+            f!("state", enum ["present", "absent", "latest"], Optional, "默认 present;latest 强制升级到仓库最新版"),
+            f!(
+                "hold",
+                Bool,
+                opt,
+                "是否锁定包版本防止自动升级(Debian apt-mark hold / RHEL versionlock)"
+            ),
         ]
     ),
     t!("image_present", Resource, "容器镜像已在目标运行时里", [
@@ -450,6 +485,10 @@ pub static BUILTINS: &[BuiltinType] = &[
         f!("creates", Path, opt, "幂等探针:此路径存在即跳过"),
         f!("async", Int, opt, "超长任务异步超时(秒):>0 时在远端后台运行并轮询防断连"),
         f!("poll", Int, opt, "异步轮询间隔(秒),默认 10"),
+        f!("rollback_cmd", Str, opt, "commit_confirmed 自动回滚命令(设置后经定时自回滚事务执行)"),
+        f!("confirm_timeout", Int, opt, "commit_confirmed 回滚超时秒数,默认 60"),
+        f!("verify_timeout", Int, opt, "commit_confirmed 验活超时秒数,默认 30"),
+        f!("verify_cmd", Str, opt, "commit_confirmed 建连后可选健康校验命令"),
     ], free: "cmd",
       note: "没有 check 就无法预演,plan 显示 `?` 并计入\"模型化欠债\" —— 接住,不羞辱,但可见。\
               退役无逆操作(返回 warn);想要退役行为请写进 procedure。\
@@ -490,6 +529,8 @@ pub static BUILTINS: &[BuiltinType] = &[
         f!("block", Str, opt, "配置块正文"),
         f!("state", enum ["present", "absent"], Optional, "默认 present"),
         f!("create", Bool, opt, "文件不存在时自动创建，默认 false"),
+        f!("validate", Str, opt, "落盘前语法校验命令(%s 替换为临时文件路径,退出 0 才覆盖目标)"),
+        f!("backup", Bool, opt, "覆盖前保留带时间戳备份文件,默认 false"),
     ], see: ["lineinfile", "template"]),
     t!("hosts_entry", Resource, "受管的 /etc/hosts 条目", [
         f!("ip", Str, req, "IP 地址"),
@@ -521,6 +562,12 @@ pub static BUILTINS: &[BuiltinType] = &[
         f!("dest", Path, req, "目标目录"),
         f!("delete", Bool, opt, "rsync 时删除目标多余文件，默认 false"),
     ], see: ["copy", "unarchive"]),
+    t!("authorized_key", Resource, "声明式 SSH 公钥管理(支持 Linux ~/.ssh 与 Windows administrators_authorized_keys)", [
+        f!("user", Str, req, "目标用户名(Windows 管理员可传 administrators 或管理员用户名)"),
+        f!("key", Str, req, "SSH 公钥文本(单行)"),
+        f!("state", enum ["present", "absent"], Optional, "默认 present"),
+        f!("path", Path, opt, "可选自定义 authorized_keys 路径"),
+    ], see: ["user"]),
 ];
 
 pub fn builtin(name: &str) -> Option<&'static BuiltinType> {

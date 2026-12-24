@@ -89,6 +89,7 @@ pub struct FakeCtx {
     // Mutex 而不是 RefCell:`Ctx` 要求 Send + Sync(并发调度会跨线程借它)。
     log: Mutex<Vec<Call>>,
     files: Mutex<BTreeMap<String, String>>,
+    templates: BTreeMap<String, String>,
     structured: Mutex<Vec<crate::structured::StructuredResult>>,
     windows: bool,
 }
@@ -122,9 +123,16 @@ impl FakeCtx {
             responses: Vec::new(),
             log: Mutex::new(Vec::new()),
             files: Mutex::new(BTreeMap::new()),
+            templates: BTreeMap::new(),
             structured: Mutex::new(Vec::new()),
             windows: false,
         }
+    }
+
+    /// Register a rendered template output for `render_material` / `render_local` / `render_inline`.
+    pub fn with_template(mut self, key: &str, rendered: &str) -> Self {
+        self.templates.insert(key.to_string(), rendered.to_string());
+        self
     }
 
     /// Configure this fake target to report `ctx.is_windows() == true`.
@@ -263,6 +271,51 @@ impl Ctx for FakeCtx {
             .lock()
             .unwrap()
             .push(Call::Place(spec.to_string(), dest.to_string()));
+        Ok(())
+    }
+    fn render_material(&self, name: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.templates.get(name).cloned())
+    }
+    fn render_local(&self, src: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.templates.get(src).cloned())
+    }
+    fn render_inline(&self, content: &str) -> anyhow::Result<Option<String>> {
+        if let Some(v) = self.templates.get(content) {
+            return Ok(Some(v.clone()));
+        }
+        Ok(Some(crate::template::render(
+            content,
+            &crate::eval::Scope::default(),
+        )?))
+    }
+    fn reboot_and_wait(&self, timeout_secs: u64, cmd: Option<&str>) -> anyhow::Result<()> {
+        let label = format!(
+            "reboot_and_wait timeout={timeout_secs} cmd={}",
+            cmd.unwrap_or("default")
+        );
+        self.log.lock().unwrap().push(Call::Run(label.clone()));
+        let (code, out) = self.answer(&label);
+        if code != 0 && !out.is_empty() {
+            anyhow::bail!("fake reboot failed: {out}");
+        }
+        Ok(())
+    }
+    fn commit_confirmed(
+        &self,
+        apply_cmd: &str,
+        rollback_cmd: &str,
+        confirm_secs: u64,
+        _verify_secs: u64,
+        _verify_cmd: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let label = format!(
+            "commit_confirmed confirm={confirm_secs} apply={apply_cmd} rollback={rollback_cmd}"
+        );
+        self.log.lock().unwrap().push(Call::Run(label.clone()));
+        let (code, out) = self.answer(&label);
+        if code != 0 && !out.is_empty() {
+            anyhow::bail!("fake commit_confirmed failed: {out}");
+        }
         Ok(())
     }
     fn record_structured(&self, result: crate::structured::StructuredResult) {

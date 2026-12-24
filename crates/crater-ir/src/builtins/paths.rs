@@ -17,6 +17,19 @@ use crate::verbs::*;
 /// 把它取到手,`diff` 就能正经比对而不是报 `?` —— 否则 verify 永远给不出绿灯。
 pub struct Template;
 
+fn render_template_source(ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Option<String>> {
+    if let Some(name) = arg_str_opt(args, "material") {
+        return ctx.render_material(name);
+    }
+    if let Some(src) = arg_str_opt(args, "src") {
+        return ctx.render_local(src);
+    }
+    if let Some(content) = arg_str_opt(args, "content") {
+        return ctx.render_inline(content);
+    }
+    Ok(None)
+}
+
 impl ResourceType for Template {
     fn name(&self) -> &'static str {
         "template"
@@ -26,13 +39,11 @@ impl ResourceType for Template {
         let mut obs = crate::builtins::copy::Copy.observe(ctx, &dest_as_copy(args)?)?;
         // 现在就渲染 —— 渲染是纯函数且只在控制端,observe 的"只读"纪律不受影响。
         if obs.present {
-            if let Some(name) = arg_str_opt(args, "material") {
-                if let Some(text) = ctx.render_material(name)? {
-                    obs.fields.insert(
-                        "want_sha256".into(),
-                        crate::builtins::copy::sha256_hex(&text),
-                    );
-                }
+            if let Some(text) = render_template_source(ctx, args)? {
+                obs.fields.insert(
+                    "want_sha256".into(),
+                    crate::builtins::copy::sha256_hex(&text),
+                );
             }
         }
         Ok(obs)
@@ -54,17 +65,17 @@ impl ResourceType for Template {
     }
 
     fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, change: &Change) -> Result<Outcome> {
-        // 渲染得出来就写渲染结果;渲染不了(如 LocalCtx)才退回原样落地。
-        if let Some(name) = arg_str_opt(args, "material") {
-            if let Some(text) = ctx.render_material(name)? {
-                let dest = arg_str(args, "dest")?;
-                ctx.write_file(dest, &text)?;
+        // 渲染得出来就写渲染结果(支持 material / src / content);渲染不了(如 LocalCtx)才退回原样落地。
+        if let Some(text) = render_template_source(ctx, args)? {
+            let dest = arg_str(args, "dest")?;
+            crate::builtins::copy::write_validated_file(ctx, dest, &text, args)?;
+            if !ctx.is_windows() {
                 crate::builtins::copy::apply_ownership(ctx, dest, args)?;
                 if let Some(mode) = arg_str_opt(args, "mode") {
                     run_ok(ctx, &format!("chmod {} {}", mode, sh(dest)))?;
                 }
-                return Ok(Outcome::Changed);
             }
+            return Ok(Outcome::Changed);
         }
         crate::builtins::copy::Copy.apply(ctx, &material_as_copy(args)?, change)
     }
@@ -138,6 +149,27 @@ impl ResourceType for LineInFile {
 
     fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
         let path = arg_str(args, "path")?;
+        if ctx.is_windows() {
+            let p = crate::os_shell::ps_quote(path);
+            let (exists, _) = ctx.probe(&format!(
+                "if (Test-Path -LiteralPath {p} -PathType Leaf) {{ exit 0 }} else {{ exit 1 }}"
+            ))?;
+            if exists != 0 {
+                return Ok(Observed::absent());
+            }
+            let pattern = arg_str_opt(args, "regexp")
+                .map(str::to_string)
+                .unwrap_or_else(|| regex_escape(arg_str_opt(args, "line").unwrap_or_default()));
+            let pat = crate::os_shell::ps_quote(&pattern);
+            let (hit, matched) = ctx.probe(&format!(
+                "$m = Select-String -LiteralPath {p} -Pattern {pat} | Select-Object -First 1; \
+                 if ($m) {{ Write-Output $m.Line; exit 0 }} else {{ exit 1 }}"
+            ))?;
+            return Ok(Observed::present([
+                ("present", (hit == 0).to_string()),
+                ("line", matched.trim().to_string()),
+            ]));
+        }
         let (exists, _) = ctx.probe(&format!("test -f {}", sh(path)))?;
         if exists != 0 {
             return Ok(Observed::absent());
@@ -188,6 +220,88 @@ impl ResourceType for LineInFile {
             .map(str::to_string)
             .unwrap_or_else(|| regex_escape(line));
 
+        if ctx.is_windows() {
+            crate::builtins::copy::maybe_backup_file(ctx, path, args)?;
+            let p = crate::os_shell::ps_quote(path);
+            let pat = crate::os_shell::ps_quote(&pattern);
+            let ln = crate::os_shell::ps_quote(line);
+            if !want_present {
+                run_ok(
+                    ctx,
+                    &format!(
+                        "if (Test-Path -LiteralPath {p}) {{ \
+                           $lines = Get-Content -LiteralPath {p} | Where-Object {{ $_ -notmatch {pat} }}; \
+                           Set-Content -LiteralPath {p} -Value $lines -Encoding UTF8 \
+                         }}"
+                    ),
+                )?;
+                return Ok(Outcome::Changed);
+            }
+            let create_block = if arg_bool(args, "create").unwrap_or(false) {
+                format!(
+                    "if (-not (Test-Path -LiteralPath {p})) {{ \
+                       $d = Split-Path -Parent {p}; if ($d) {{ New-Item -ItemType Directory -Force -Path $d | Out-Null }}; \
+                       New-Item -ItemType File -Force -Path {p} | Out-Null \
+                     }}; "
+                )
+            } else {
+                String::new()
+            };
+            run_ok(
+                ctx,
+                &format!(
+                    "{create_block}$lines = @(Get-Content -LiteralPath {p} -ErrorAction SilentlyContinue); \
+                     $matched = $false; \
+                     $out = foreach ($x in $lines) {{ if ($x -match {pat}) {{ $matched = $true; {ln} }} else {{ $x }} }}; \
+                     if (-not $matched) {{ $out += {ln} }}; \
+                     Set-Content -LiteralPath {p} -Value $out -Encoding UTF8"
+                ),
+            )?;
+            return Ok(Outcome::Changed);
+        }
+
+        if let Some(validate_tpl) = arg_str_opt(args, "validate") {
+            let (code, current) = ctx.probe(&format!("cat {} 2>/dev/null || true", sh(path)))?;
+            let _ = code;
+            let mut next_lines: Vec<String> = Vec::new();
+            let mut replaced = false;
+            // Use target-side sed on a validated temp copy when regexp is present.
+            let tok = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = format!("/tmp/.crater-validate-{tok:x}");
+            ctx.write_file(&tmp, &current)?;
+            let edit_cmd = if !want_present {
+                format!("sed -i -E {} {}", sh(&format!("/{}/d", pattern)), sh(&tmp))
+            } else {
+                format!(
+                    "if grep -qE {p} {f}; then sed -i -E {sub} {f}; else printf '%s\\n' {l} >> {f}; fi",
+                    p = sh(&pattern),
+                    f = sh(&tmp),
+                    sub = sh(&format!("\\|{}|s|.*|{}|", sed_delim(&pattern), sed_repl(line))),
+                    l = sh(line)
+                )
+            };
+            let _ = (&mut next_lines, &mut replaced);
+            run_ok(ctx, &edit_cmd)?;
+            let check_cmd = if validate_tpl.contains("%s") {
+                validate_tpl.replace("%s", &sh(&tmp))
+            } else {
+                format!("{validate_tpl} {}", sh(&tmp))
+            };
+            let res = ctx.run(&check_cmd);
+            let _ = ctx.run(&format!("rm -f {}", sh(&tmp)));
+            let (vcode, vout) = res?;
+            if vcode != 0 {
+                anyhow::bail!(
+                    "validate 校验失败(exit {vcode},未覆盖 {path}):{check_cmd}\n{}",
+                    vout.trim()
+                );
+            }
+        }
+        crate::builtins::copy::maybe_backup_file(ctx, path, args)?;
+
         if !want_present {
             run_ok(
                 ctx,
@@ -198,14 +312,6 @@ impl ResourceType for LineInFile {
         if arg_bool(args, "create").unwrap_or(false) {
             run_ok(ctx, &format!("touch {}", sh(path)))?;
         }
-        // 有匹配就替换,没有就追加 —— 一条命令覆盖两种情形,少一次往返。
-        //
-        // **替换的是整行,不是匹配到的那一段。** 早先写的是 `s|PAT|LINE|`,
-        // 于是 `^#?listen_addresses` 只换掉行首那几个字,行尾的
-        // `= 'localhost'  # 注释` 原样留下 —— 产出一行语法非法的配置,
-        // 而 postgres 要到重启时才告诉你 "invalid line 60"。
-        //
-        // 正确写法是按模式**定址**、再把整行内容替换:`\|PAT|s|.*|LINE|`。
         let cmd = format!(
             "if grep -qE {p} {f}; then sed -i -E {sub} {f}; else printf '%s\\n' {l} >> {f}; fi",
             p = sh(&pattern),
@@ -261,7 +367,15 @@ impl ResourceType for Unarchive {
             // 没有 creates 就无从判定 —— 现实读不出来,如实报告。
             return Ok(Observed::default());
         };
-        let (code, _) = ctx.probe(&format!("test -e {}", sh(creates)))?;
+        let cmd = if ctx.is_windows() {
+            format!(
+                "if (Test-Path -LiteralPath {}) {{ exit 0 }} else {{ exit 1 }}",
+                crate::os_shell::ps_quote(creates)
+            )
+        } else {
+            format!("test -e {}", sh(creates))
+        };
+        let (code, _) = ctx.probe(&cmd)?;
         Ok(if code == 0 {
             Observed::present([("creates", creates.to_string())])
         } else {
@@ -286,6 +400,44 @@ impl ResourceType for Unarchive {
     fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _change: &Change) -> Result<Outcome> {
         let to = arg_str(args, "to")?;
         let strip = args.get("strip").and_then(|v| v.as_u64()).unwrap_or(0);
+        if ctx.is_windows() {
+            let p_to = crate::os_shell::ps_quote(to);
+            run_ok(
+                ctx,
+                &format!("New-Item -ItemType Directory -Force -Path {p_to} | Out-Null"),
+            )?;
+            let archive = match arg_str_opt(args, "from") {
+                Some(p) => p.to_string(),
+                None => {
+                    let name = arg_str(args, "material")?;
+                    let tmp = format!("C:\\Windows\\Temp\\crater-unarchive-{name}");
+                    ctx.place_material(name, &tmp)?;
+                    tmp
+                }
+            };
+            let p_arc = crate::os_shell::ps_quote(&archive);
+            let strip_flag = if strip > 0 {
+                format!(" --strip-components={strip}")
+            } else {
+                String::new()
+            };
+            run_ok(
+                ctx,
+                &format!(
+                    "if ({p_arc}.ToLower().EndsWith('.zip')) {{ \
+                       Expand-Archive -LiteralPath {p_arc} -DestinationPath {p_to} -Force \
+                     }} else {{ \
+                       tar.exe -xf {p_arc} -C {p_to}{strip_flag} \
+                     }}"
+                ),
+            )?;
+            if arg_str_opt(args, "from").is_none() {
+                let _ = ctx.run(&format!(
+                    "Remove-Item -LiteralPath {p_arc} -Force -ErrorAction SilentlyContinue"
+                ));
+            }
+            return Ok(Outcome::Changed);
+        }
         run_ok(ctx, &format!("mkdir -p {}", sh(to)))?;
 
         // 归档要么已在目标上(`from:`),要么先把物料落到临时路径再解。

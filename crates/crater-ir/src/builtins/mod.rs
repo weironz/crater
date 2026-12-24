@@ -35,6 +35,9 @@ pub fn get(name: &str) -> Option<&'static dyn ResourceType> {
         "swap" => Some(&host::Swap),
         "kernel_modules" => Some(&host::KernelModules),
         "kernel_cmdline" => Some(&host::KernelCmdline),
+        "limits" => Some(&host::Limits),
+        "modprobe_opts" => Some(&host::ModprobeOpts),
+        "reboot" => Some(&host::Reboot),
         "sysctl" => Some(&host::Sysctl),
         "user" => Some(&host::User),
         "group" => Some(&host::Group),
@@ -51,6 +54,7 @@ pub fn get(name: &str) -> Option<&'static dyn ResourceType> {
         "repo" => Some(&extras::Repo),
         "firewall" => Some(&extras::Firewall),
         "sync_dir" => Some(&extras::SyncDir),
+        "authorized_key" => Some(&extras::AuthorizedKey),
         // 过程性原语
         "shell" => Some(&pkg::Shell),
         "wait" => Some(&pkg::Wait),

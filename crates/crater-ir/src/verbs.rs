@@ -244,6 +244,33 @@ pub trait Ctx: Send + Sync {
         Ok(None)
     }
 
+    /// 在**控制端**读取并渲染本地模板文件 `src`(相对蓝图目录解析)。
+    fn render_local(&self, _src: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// 在**控制端**渲染内联模板文本 `content`。
+    fn render_inline(&self, _content: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// 触发目标机重启并等待 `boot_id` 变化及连接恢复。
+    fn reboot_and_wait(&self, _timeout_secs: u64, _cmd: Option<&str>) -> anyhow::Result<()> {
+        anyhow::bail!("此上下文不支持远端重启等待(reboot_and_wait)")
+    }
+
+    /// 断连自动回滚事务:挂载定时回滚 → 执行变更 → 新建连接验活后取消回滚。
+    fn commit_confirmed(
+        &self,
+        _apply_cmd: &str,
+        _rollback_cmd: &str,
+        _confirm_secs: u64,
+        _verify_secs: u64,
+        _verify_cmd: Option<&str>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("此上下文不支持 commit_confirmed 断连自动回滚")
+    }
+
     /// Returns `true` when the target host runs Windows / PowerShell.
     fn is_windows(&self) -> bool {
         false

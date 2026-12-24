@@ -298,7 +298,7 @@ impl ResourceType for BlockInFile {
             // Windows text files (notably `hosts`) are CRLF.
             next = next.replace('\n', "\r\n");
         }
-        ctx.write_file(path, &next)?;
+        crate::builtins::copy::write_validated_file(ctx, path, &next, args)?;
         Ok(Outcome::Changed)
     }
 
@@ -708,6 +708,166 @@ impl ResourceType for SyncDir {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 7. authorized_key (Linux ~/.ssh/authorized_keys & Windows OpenSSH)
+// ---------------------------------------------------------------------------
+
+pub struct AuthorizedKey;
+
+fn authorized_key_path_windows(args: &ResolvedArgs) -> Result<String> {
+    if let Some(p) = arg_str_opt(args, "path") {
+        return Ok(p.to_string());
+    }
+    let user = arg_str(args, "user")?;
+    if user.eq_ignore_ascii_case("administrators") || user.eq_ignore_ascii_case("administrator") {
+        Ok("C:\\ProgramData\\ssh\\administrators_authorized_keys".to_string())
+    } else {
+        Ok(format!("C:\\Users\\{user}\\.ssh\\authorized_keys"))
+    }
+}
+
+impl ResourceType for AuthorizedKey {
+    fn name(&self) -> &'static str {
+        "authorized_key"
+    }
+
+    fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
+        let key = arg_str(args, "key")?.trim();
+        if ctx.is_windows() {
+            let path = authorized_key_path_windows(args)?;
+            let p = crate::os_shell::ps_quote(&path);
+            let k = crate::os_shell::ps_quote(key);
+            let (code, _) = ctx.probe(&format!(
+                "if ((Test-Path -LiteralPath {p}) -and ((Get-Content -LiteralPath {p} -ErrorAction SilentlyContinue) -contains {k})) {{ exit 0 }} else {{ exit 1 }}"
+            ))?;
+            return Ok(if code == 0 {
+                Observed::present([("key_present", "true".into())])
+            } else {
+                Observed::absent()
+            });
+        }
+        let user = arg_str(args, "user")?;
+        let path_expr = match arg_str_opt(args, "path") {
+            Some(p) => sh(p),
+            None => format!(
+                "\"$(getent passwd {u} | cut -d: -f6)/.ssh/authorized_keys\"",
+                u = sh(user)
+            ),
+        };
+        let (code, _) = ctx.probe(&format!(
+            "test -f {path_expr} && grep -qxF {} {path_expr}",
+            sh(key)
+        ))?;
+        Ok(if code == 0 {
+            Observed::present([("key_present", "true".into())])
+        } else {
+            Observed::absent()
+        })
+    }
+
+    fn diff(&self, input: &DiffInput) -> Change {
+        let want_present = arg_str_opt(input.args, "state").unwrap_or("present") != "absent";
+        match (want_present, input.observed.present) {
+            (true, true) | (false, false) => Change::Ok,
+            (true, false) => Change::Create(vec![FieldDiff::set(
+                "authorized_key",
+                arg_str_opt(input.args, "user").unwrap_or("?"),
+            )]),
+            (false, true) => Change::Destroy,
+        }
+    }
+
+    fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _c: &Change) -> Result<Outcome> {
+        let key = arg_str(args, "key")?.trim();
+        let want_present = arg_str_opt(args, "state").unwrap_or("present") != "absent";
+        if ctx.is_windows() {
+            let path = authorized_key_path_windows(args)?;
+            let p = crate::os_shell::ps_quote(&path);
+            let k = crate::os_shell::ps_quote(key);
+            if !want_present {
+                run_ok(
+                    ctx,
+                    &format!(
+                        "if (Test-Path -LiteralPath {p}) {{ \
+                           $lines = Get-Content -LiteralPath {p} | Where-Object {{ $_ -ne {k} }}; \
+                           Set-Content -LiteralPath {p} -Value $lines -Encoding UTF8 \
+                         }}"
+                    ),
+                )?;
+                return Ok(Outcome::Changed);
+            }
+            let acl = if path
+                .to_ascii_lowercase()
+                .contains("administrators_authorized_keys")
+            {
+                format!(
+                    "icacls.exe {p} /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null"
+                )
+            } else {
+                let u = arg_str(args, "user")?;
+                let grant = crate::os_shell::ps_quote(&format!("{u}:F"));
+                format!("icacls.exe {p} /inheritance:r /grant {grant} /grant 'SYSTEM:F' | Out-Null")
+            };
+            run_ok(
+                ctx,
+                &format!(
+                    "$d = Split-Path -Parent {p}; if ($d) {{ New-Item -ItemType Directory -Force -Path $d | Out-Null }}; \
+                     $lines = @(Get-Content -LiteralPath {p} -ErrorAction SilentlyContinue); \
+                     if ($lines -notcontains {k}) {{ Add-Content -LiteralPath {p} -Value {k} -Encoding UTF8 }}; \
+                     {acl}"
+                ),
+            )?;
+            return Ok(Outcome::Changed);
+        }
+
+        let user = arg_str(args, "user")?;
+        let q_user = sh(user);
+        let q_key = sh(key);
+        let path_init = match arg_str_opt(args, "path") {
+            Some(p) => format!("AK={}", sh(p)),
+            None => format!(
+                "HOME_DIR=$(getent passwd {q_user} | cut -d: -f6); \
+                 [ -n \"$HOME_DIR\" ] || {{ echo 'unknown user' >&2; exit 1; }}; \
+                 AK=\"$HOME_DIR/.ssh/authorized_keys\""
+            ),
+        };
+        if !want_present {
+            run_ok(
+                ctx,
+                &format!(
+                    "{path_init}; \
+                     if [ -f \"$AK\" ]; then \
+                       grep -vxF {q_key} \"$AK\" > \"$AK.tmp\" || true; \
+                       mv -f \"$AK.tmp\" \"$AK\"; \
+                     fi"
+                ),
+            )?;
+            return Ok(Outcome::Changed);
+        }
+        run_ok(
+            ctx,
+            &format!(
+                "{path_init}; \
+                 SSH_DIR=$(dirname \"$AK\"); \
+                 mkdir -p \"$SSH_DIR\" && chmod 700 \"$SSH_DIR\" && \
+                 touch \"$AK\" && chmod 600 \"$AK\" && \
+                 (grep -qxF {q_key} \"$AK\" || printf '%s\\n' {q_key} >> \"$AK\") && \
+                 chown -R \"$(id -u {q_user}):$(id -g {q_user})\" \"$SSH_DIR\""
+            ),
+        )?;
+        Ok(Outcome::Changed)
+    }
+
+    fn destroy(&self, ctx: &dyn Ctx, args: &ResolvedArgs, obs: &Observed) -> Result<Outcome> {
+        if !obs.present {
+            return Ok(Outcome::Ok);
+        }
+        let mut a = args.clone();
+        a.insert("state".into(), crate::eval::Yaml::from("absent"));
+        self.apply(ctx, &a, &Change::Destroy)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,6 +1086,38 @@ mod tests {
                 upstream_changed: false,
             }),
             Change::Ok
+        );
+    }
+
+    #[test]
+    fn authorized_key_manages_linux_and_windows_admin_keys() {
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey ops@crater";
+        let ctx = FakeCtx::new().on("", 0, "");
+        let a = args(&[("user", Yaml::from("ubuntu")), ("key", Yaml::from(key))]);
+        AuthorizedKey
+            .apply(&ctx, &a, &Change::Create(vec![]))
+            .unwrap();
+        assert!(
+            ctx.calls().iter().any(|c| c.text().contains("chmod 600")),
+            "{:?}",
+            ctx.calls()
+        );
+
+        let wctx = FakeCtx::new().windows().on("", 0, "");
+        let wa = args(&[
+            ("user", Yaml::from("administrators")),
+            ("key", Yaml::from(key)),
+        ]);
+        AuthorizedKey
+            .apply(&wctx, &wa, &Change::Create(vec![]))
+            .unwrap();
+        assert!(
+            wctx.calls()
+                .iter()
+                .any(|c| c.text().contains("administrators_authorized_keys")
+                    && c.text().contains("icacls")),
+            "{:?}",
+            wctx.calls()
         );
     }
 }

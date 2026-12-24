@@ -119,6 +119,17 @@ pub fn windows_batched_facts_script() -> String {
         format!(
             "Write-Output ('{p}version=' + [Environment]::OSVersion.Version.Major.ToString() + '.' + [Environment]::OSVersion.Version.Minor.ToString())"
         ),
+        format!("Write-Output ('{p}cpu_cores=' + [Environment]::ProcessorCount.ToString())"),
+        format!(
+            "Write-Output ('{p}mem_mb=' + [Math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1048576).ToString())"
+        ),
+        format!(
+            "Write-Output ('{p}efi=' + (if ({} -eq 'UEFI') {{ 'true' }} else {{ 'false' }}))",
+            env("firmware_type")
+        ),
+        format!(
+            "Write-Output ('{p}virtualization=' + (if ((Get-CimInstance Win32_ComputerSystem).Model.ToLower().Contains('virtual')) {{ 'vm' }} else {{ 'none' }}))"
+        ),
     ];
     ps_command_inline(&lines.join("; "))
 }

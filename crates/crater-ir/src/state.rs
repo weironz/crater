@@ -376,6 +376,10 @@ mod tests {
             args: Default::default(),
             observed: Observed::present([("mode", "750".into())]),
             change,
+            deps: Vec::new(),
+            tags: Vec::new(),
+            retries: 0,
+            retry_delay: 2,
             no_log: false,
         }
     }

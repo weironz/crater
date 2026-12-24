@@ -437,11 +437,12 @@ impl ResourceType for SystemdUnit {
     fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _c: &Change) -> Result<Outcome> {
         let path = unit_path(args)?;
         if let Some(m) = arg_str_opt(args, "from_material") {
+            crate::builtins::copy::maybe_backup_file(ctx, &path, args)?;
             ctx.place_material(m, &path)?;
         } else if let Some(content) = arg_str_opt(args, "content") {
-            ctx.write_file(&path, content)?;
+            crate::builtins::copy::write_validated_file(ctx, &path, content, args)?;
         } else {
-            ctx.write_file(&path, &render_unit(args))?;
+            crate::builtins::copy::write_validated_file(ctx, &path, &render_unit(args), args)?;
         }
         // dropin 各自独立成文件,便于覆盖上游 unit 而不改它。
         for dropin in list_of(args, "dropins") {

@@ -23,6 +23,14 @@ pub struct PlanItem {
     pub args: ResolvedArgs,
     pub observed: Observed,
     pub change: Change,
+    /// 显式声明的依赖 id(空 = 沿用传统顺序传播)。
+    pub deps: Vec<String>,
+    /// 资源标签。
+    pub tags: Vec<String>,
+    /// apply 失败重试次数。
+    pub retries: u32,
+    /// 重试间隔秒数。
+    pub retry_delay: u64,
     /// 为 true 时脱敏标签、差异字段与错误输出。
     pub no_log: bool,
 }
@@ -136,20 +144,94 @@ impl RunReport {
 /// 展开后的一条待办(资源 × each 项),`when` 已判定为真。
 struct Unit {
     id: String,
+    base_id: String,
     ty: String,
     args: ResolvedArgs,
+    deps: Vec<String>,
+    tags: Vec<String>,
+    retries: u32,
+    retry_delay: u64,
     no_log: bool,
 }
 
-/// 展开 `on` / `when` / `each`,把声明变成**这台机器上**的一串具体待办。
-///
-/// 三者正交,顺序也不能换:`on:` 决定"这台要不要参与"(机群层),`when:` 决定
-/// "参与了要不要做"(单机条件),`each:` 决定"做几遍"。
+fn tag_selected(tags: &[String], include: &[String], exclude: &[String]) -> bool {
+    if !include.is_empty() && !tags.iter().any(|t| include.iter().any(|inc| inc == t)) {
+        return false;
+    }
+    if !exclude.is_empty() && tags.iter().any(|t| exclude.iter().any(|exc| exc == t)) {
+        return false;
+    }
+    true
+}
+
+/// 保持声明顺序为默认次序的拓扑排序:仅当存在显式 `deps` 时重排。
+fn topo_sort_units(units: Vec<Unit>) -> Vec<Unit> {
+    if !units.iter().any(|u| !u.deps.is_empty()) {
+        return units;
+    }
+    let n = units.len();
+    let mut id_indices: std::collections::BTreeMap<&str, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (i, u) in units.iter().enumerate() {
+        id_indices.entry(u.id.as_str()).or_default().push(i);
+        if u.base_id != u.id {
+            id_indices.entry(u.base_id.as_str()).or_default().push(i);
+        }
+    }
+    let mut indeg = vec![0usize; n];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, u) in units.iter().enumerate() {
+        let mut seen = std::collections::BTreeSet::new();
+        for dep in &u.deps {
+            if let Some(parents) = id_indices.get(dep.as_str()) {
+                for &p in parents {
+                    if p != i && seen.insert(p) {
+                        adj[p].push(i);
+                        indeg[i] += 1;
+                    }
+                }
+            }
+        }
+    }
+    // 最小堆按原始声明下标出队,保证无依赖关系时严格维持声明顺序。
+    let mut ready: std::collections::BinaryHeap<std::cmp::Reverse<usize>> =
+        std::collections::BinaryHeap::new();
+    for (i, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
+            ready.push(std::cmp::Reverse(i));
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    while let Some(std::cmp::Reverse(u)) = ready.pop() {
+        order.push(u);
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                ready.push(std::cmp::Reverse(v));
+            }
+        }
+    }
+    if order.len() < n {
+        // 环已由 lint 拦截;运行时兜底保留剩余项避免静默丢步。
+        for i in 0..n {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+    }
+    let mut slots: Vec<Option<Unit>> = units.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+/// 展开 `on` / `when` / `each` / `tags`,并按 `deps:` 拓扑排序。
 fn expand(bp: &Blueprint, scope: &Scope) -> Result<Vec<Unit>> {
     let fleet = scope.fleet.clone().unwrap_or_default();
     let host = scope.host.clone().unwrap_or_default();
     let mut out = Vec::new();
     for r in &bp.resources {
+        if !tag_selected(&r.tags, &scope.include_tags, &scope.exclude_tags) {
+            continue;
+        }
         // `on:` 先判:不选中这台就连 plan 都不该出现它。
         if !fleet
             .matches(&r.on, &host, scope)
@@ -178,12 +260,13 @@ fn expand(bp: &Blueprint, scope: &Scope) -> Result<Vec<Unit>> {
             }
         }
     }
-    Ok(out)
+    Ok(topo_sort_units(out))
 }
 
 fn unit(r: &ResourceDecl, scope: &Scope, id: &str) -> Result<Unit> {
     Ok(Unit {
         id: id.to_string(),
+        base_id: r.id.clone(),
         ty: r.ty.clone(),
         args: scope.resolve_args(&r.args).map_err(|e| {
             if r.no_log {
@@ -192,6 +275,10 @@ fn unit(r: &ResourceDecl, scope: &Scope, id: &str) -> Result<Unit> {
                 anyhow::anyhow!("{id}:{e}")
             }
         })?,
+        deps: r.deps.clone(),
+        tags: r.tags.clone(),
+        retries: r.retries,
+        retry_delay: r.retry_delay,
         no_log: r.no_log,
     })
 }
@@ -220,12 +307,17 @@ pub fn plan(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx) -> Result<Plan> {
 pub fn plan_with(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx, intent: Intent) -> Result<Plan> {
     let units = expand(bp, scope)?;
     let mut items = Vec::new();
-    // 保守的上游传播规则(rustfs 裁定 B):**本轮任一在先的资源会变**,
-    // 就把"上游已变"传给后面的资源。精确到字段的传播留到 P1;
-    // 保守的方向是"宁可多重启一次",而不是漏重启。
-    let mut upstream_changed = false;
+    // 显式声明 `deps:` 时按精确依赖集合传播 `upstream_changed`;
+    // 未声明 `deps:` 时沿用原有保守传播规则(前序任一变更向下传播),保持 100% 向后兼容。
+    let mut any_changed = false;
+    let mut changed_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for u in units {
+        let item_upstream = if u.deps.is_empty() {
+            any_changed
+        } else {
+            u.deps.iter().any(|d| changed_ids.contains(d))
+        };
         // L2:blueprint 自定义类型 —— 现实靠作者的探针读,动作是一支舞。
         if let Some(def) = bp.custom_type(&u.ty) {
             let (observed, change) = plan_custom(def, ctx, scope, &u.args).map_err(|e| {
@@ -236,7 +328,9 @@ pub fn plan_with(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx, intent: Intent) -
                 }
             })?;
             if intent == Intent::Converge && !change.is_noop() {
-                upstream_changed = true;
+                any_changed = true;
+                changed_ids.insert(u.id.clone());
+                changed_ids.insert(u.base_id.clone());
             }
             let change = if u.no_log {
                 redact_change(change)
@@ -249,6 +343,10 @@ pub fn plan_with(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx, intent: Intent) -
                 args: u.args,
                 observed,
                 change,
+                deps: u.deps,
+                tags: u.tags,
+                retries: u.retries,
+                retry_delay: u.retry_delay,
                 no_log: u.no_log,
             });
             continue;
@@ -260,6 +358,10 @@ pub fn plan_with(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx, intent: Intent) -
                 args: u.args,
                 observed: Observed::default(),
                 change: Change::Unknown(format!("类型 `{}` 尚无五动词实现", u.ty)),
+                deps: u.deps,
+                tags: u.tags,
+                retries: u.retries,
+                retry_delay: u.retry_delay,
                 no_log: u.no_log,
             });
             continue;
@@ -274,12 +376,14 @@ pub fn plan_with(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx, intent: Intent) -
         let change = rt.diff(&DiffInput {
             args: &u.args,
             observed: &observed,
-            upstream_changed,
+            upstream_changed: item_upstream,
         });
         // 审计语境下不传播:一处漂移不该把后面所有资源染红。
         if intent == Intent::Converge && !change.is_noop() && !matches!(change, Change::Unknown(_))
         {
-            upstream_changed = true;
+            any_changed = true;
+            changed_ids.insert(u.id.clone());
+            changed_ids.insert(u.base_id.clone());
         }
         let change = if u.no_log {
             redact_change(change)
@@ -292,6 +396,10 @@ pub fn plan_with(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx, intent: Intent) -
             args: u.args,
             observed,
             change,
+            deps: u.deps,
+            tags: u.tags,
+            retries: u.retries,
+            retry_delay: u.retry_delay,
             no_log: u.no_log,
         });
     }
@@ -328,12 +436,22 @@ pub fn converge_with(
     //
     // 这里按**实际结果**补一次传导:上游真动过、而某项在计划里是 Ok 的,
     // 就重新观察一次再判 —— 现实可能已经不是计划时那个样子了。
-    let mut upstream_changed = false;
+    let mut any_changed = false;
+    let mut changed_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for item in &p.items {
-        let (outcome, changed) = converge_item(bp, ctx, item, upstream_changed)?;
+        let item_upstream = if item.deps.is_empty() {
+            any_changed
+        } else {
+            item.deps.iter().any(|d| changed_ids.contains(d))
+        };
+        let (outcome, changed) = converge_item(bp, ctx, item, item_upstream)?;
         if changed {
-            upstream_changed = true;
+            any_changed = true;
+            changed_ids.insert(item.id.clone());
+            if let Some((base, _)) = item.id.split_once('[') {
+                changed_ids.insert(base.to_string());
+            }
         }
         if let Some(def) = bp.custom_type(&item.ty) {
             if !matches!(item.change, Change::Ok) {
@@ -423,7 +541,19 @@ pub fn converge_item(
         change => {
             let rt = resolve_type(bp, &item.ty)
                 .ok_or_else(|| anyhow::anyhow!("类型 `{}` 无实现", item.ty))?;
-            let outcome = rt.apply(ctx, &item.args, change).map_err(&map_err)?;
+            let mut attempt = 0u32;
+            let outcome = loop {
+                match rt.apply(ctx, &item.args, change) {
+                    Ok(oc) => break oc,
+                    Err(_e) if attempt < item.retries => {
+                        attempt += 1;
+                        if item.retry_delay > 0 {
+                            std::thread::sleep(std::time::Duration::from_secs(item.retry_delay));
+                        }
+                    }
+                    Err(e) => return Err(map_err(e)),
+                }
+            };
             Ok((outcome, outcome == Outcome::Changed))
         }
     }
@@ -482,6 +612,10 @@ fn plan_destroy_inner(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx) -> Result<Pl
                 args: u.args,
                 observed,
                 change,
+                deps: u.deps,
+                tags: u.tags,
+                retries: u.retries,
+                retry_delay: u.retry_delay,
                 no_log: u.no_log,
             });
             continue;
@@ -493,6 +627,10 @@ fn plan_destroy_inner(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx) -> Result<Pl
                 args: u.args,
                 observed: Observed::default(),
                 change: Change::Unknown(format!("类型 `{}` 尚无五动词实现", u.ty)),
+                deps: u.deps,
+                tags: u.tags,
+                retries: u.retries,
+                retry_delay: u.retry_delay,
                 no_log: u.no_log,
             });
             continue;
@@ -513,6 +651,10 @@ fn plan_destroy_inner(bp: &Blueprint, scope: &Scope, ctx: &dyn Ctx) -> Result<Pl
             args: u.args,
             observed,
             change,
+            deps: u.deps,
+            tags: u.tags,
+            retries: u.retries,
+            retry_delay: u.retry_delay,
             no_log: u.no_log,
         });
     }
@@ -717,5 +859,144 @@ resources:
             run_idx + 1,
             "async-step 失败后必须立即中止，不得继续执行任何后续操作: {calls:?}"
         );
+    }
+
+    #[test]
+    fn explicit_deps_isolate_upstream_changed_and_reorder_topologically() {
+        let bp = blueprint_from_str(
+            r#"
+name: deps-demo
+resources:
+  - id: unrelated
+    copy: { content: "hi\n", dest: /tmp/unrelated.txt }
+  - id: svc
+    deps: [cfg]
+    service: { name: nginx, state: started }
+  - id: cfg
+    copy: { content: "same\n", dest: /etc/nginx/nginx.conf }
+"#,
+        )
+        .unwrap();
+        assert!(crate::lint::errors(&crate::lint::lint(&bp)).is_empty());
+
+        let cfg_sha = crate::builtins::copy::sha256_hex("same\n");
+        let ctx = FakeCtx::new()
+            .on(
+                "test -f '/etc/nginx/nginx.conf'",
+                0,
+                &format!("{cfg_sha}\n644\nroot\nroot\n"),
+            )
+            .on(
+                "systemctl is-active 'nginx'",
+                0,
+                "active\u{1}enabled\u{1}nginx.service enabled",
+            );
+
+        let p = plan(&bp, &scope_from_defaults(&bp), &ctx).unwrap();
+        // `cfg` must be ordered before `svc` because `svc` declares `deps: [cfg]`.
+        let cfg_pos = p.items.iter().position(|i| i.id == "cfg").unwrap();
+        let svc_pos = p.items.iter().position(|i| i.id == "svc").unwrap();
+        assert!(
+            cfg_pos < svc_pos,
+            "expected cfg before svc: {:?}",
+            p.items.iter().map(|i| &i.id).collect::<Vec<_>>()
+        );
+        // `unrelated` changes, `cfg` is Ok -> `svc` depends ONLY on `cfg`, so `svc` MUST stay Ok!
+        assert_eq!(p.items[svc_pos].change, Change::Ok);
+    }
+
+    #[test]
+    fn lint_catches_unknown_and_cyclic_deps() {
+        let bad_ref = blueprint_from_str(
+            "name: bad\nresources:\n  - id: a\n    deps: [ghost]\n    file: { path: /tmp/a, state: directory }\n",
+        )
+        .unwrap();
+        let bad_diags = crate::lint::lint(&bad_ref);
+        let errs = crate::lint::errors(&bad_diags);
+        assert!(errs.iter().any(|d| d.msg.contains("ghost")), "{errs:?}");
+
+        let cycle = blueprint_from_str(
+            "name: cyc\nresources:\n  - id: a\n    deps: [b]\n    file: { path: /tmp/a, state: directory }\n  - id: b\n    deps: [a]\n    file: { path: /tmp/b, state: directory }\n",
+        )
+        .unwrap();
+        let cyc_diags = crate::lint::lint(&cycle);
+        let cyc_errs = crate::lint::errors(&cyc_diags);
+        assert!(
+            cyc_errs.iter().any(|d| d.msg.contains("循环依赖")),
+            "{cyc_errs:?}"
+        );
+    }
+
+    #[test]
+    fn scope_tags_filter_resources_and_validate_guards_write() {
+        let bp = blueprint_from_str(
+            r#"
+name: tags-val
+resources:
+  - id: r1
+    tags: [ntp]
+    copy: { content: "bad", dest: /etc/ssh/sshd_config, validate: "sshd -t -f %s", backup: true }
+  - id: r2
+    tags: [grub]
+    file: { path: /tmp/g, state: directory }
+"#,
+        )
+        .unwrap();
+        let mut scope = scope_from_defaults(&bp);
+        scope.include_tags = vec!["ntp".into()];
+        let ctx = FakeCtx::new().on("sshd -t -f", 1, "syntax error");
+        let p = plan(&bp, &scope, &ctx).unwrap();
+        assert_eq!(p.items.len(), 1);
+        assert_eq!(p.items[0].id, "r1");
+
+        let err = converge(&bp, &scope, &ctx).unwrap_err().to_string();
+        assert!(err.contains("validate 校验失败"), "{err}");
+        assert!(
+            ctx.written_file("/etc/ssh/sshd_config").is_none(),
+            "failed validate must never overwrite destination"
+        );
+    }
+
+    #[test]
+    fn template_src_and_content_render_and_detect_drift() {
+        let bp = blueprint_from_str(
+            r#"
+name: tpl-src
+resources:
+  - id: t1
+    template: { src: conf.j2, dest: /etc/app.conf }
+"#,
+        )
+        .unwrap();
+        let ctx = FakeCtx::new().with_template("conf.j2", "listen=8080\n");
+        let report = converge(&bp, &scope_from_defaults(&bp), &ctx).unwrap();
+        assert_eq!(report.changed(), 1);
+        assert_eq!(
+            ctx.written_file("/etc/app.conf").as_deref(),
+            Some("listen=8080\n")
+        );
+    }
+
+    #[test]
+    fn shell_with_rollback_cmd_routes_through_commit_confirmed() {
+        let bp = blueprint_from_str(
+            r#"
+name: cc-demo
+resources:
+  - id: net
+    shell:
+      cmd: "netplan apply"
+      check: "false"
+      rollback_cmd: "netplan apply --rollback"
+      confirm_timeout: 45
+"#,
+        )
+        .unwrap();
+        let ctx = FakeCtx::new().on("commit_confirmed", 0, "");
+        converge(&bp, &scope_from_defaults(&bp), &ctx).unwrap();
+        assert!(ctx
+            .calls()
+            .iter()
+            .any(|c| c.text().contains("commit_confirmed confirm=45")));
     }
 }

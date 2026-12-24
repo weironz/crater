@@ -87,6 +87,30 @@ const FACTS: &[FactSpec] = &[
         cmd: "ip -4 route show default 2>/dev/null | grep -oE 'dev [^ ]+' | awk '{print $2}' | head -1",
         normalize: |s| s.trim().to_string(),
     },
+    FactSpec {
+        name: "cpu_cores",
+        doc: "逻辑 CPU 核数(用于按规格调参)",
+        cmd: "nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1",
+        normalize: trim,
+    },
+    FactSpec {
+        name: "mem_mb",
+        doc: "物理内存总量(MiB)",
+        cmd: "awk '/^MemTotal:/ {printf \"%d\", $2/1024}' /proc/meminfo 2>/dev/null || true",
+        normalize: trim,
+    },
+    FactSpec {
+        name: "efi",
+        doc: "是否 UEFI 引导(true / false)",
+        cmd: "if [ -d /sys/firmware/efi ]; then echo true; else echo false; fi",
+        normalize: trim,
+    },
+    FactSpec {
+        name: "virtualization",
+        doc: "虚拟化环境(none / kvm / vmware / docker / container…)",
+        cmd: "systemd-detect-virt 2>/dev/null || echo none",
+        normalize: trim,
+    },
 ];
 
 fn trim(s: &str) -> String {
