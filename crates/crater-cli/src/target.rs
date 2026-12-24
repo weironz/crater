@@ -123,6 +123,12 @@ pub(crate) struct TargetOpts {
     /// 离线闭包分离签名文件路径(默认 `<closure>.sig`)
     #[arg(long, value_name = "FILE")]
     pub(crate) closure_sig: Option<PathBuf>,
+    /// 仅执行带有指定标签的资源(逗号分隔,如 `--tags ntp,grub`)
+    #[arg(long, value_name = "TAGS")]
+    pub(crate) tags: Option<String>,
+    /// 跳过带有指定标签的资源(逗号分隔,如 `--skip-tags reboot`)
+    #[arg(long, value_name = "TAGS")]
+    pub(crate) skip_tags: Option<String>,
 }
 
 impl fmt::Debug for TargetOpts {

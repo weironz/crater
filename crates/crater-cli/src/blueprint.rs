@@ -101,6 +101,34 @@ impl Ctx for RemoteCtx {
         // 物料解析由 `MaterialCtx` 包在外层完成;裸的传输层不该知道物料是什么。
         anyhow::bail!("物料 `{name}` → {dest}:未经 MaterialCtx 包装(内部错误)")
     }
+    fn reboot_and_wait(&self, timeout_secs: u64, cmd: Option<&str>) -> anyhow::Result<()> {
+        self.bridge(self.exec.reboot_and_wait(timeout_secs, cmd))
+    }
+    fn commit_confirmed(
+        &self,
+        apply_cmd: &str,
+        rollback_cmd: &str,
+        confirm_secs: u64,
+        verify_secs: u64,
+        verify_cmd: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.bridge(self.exec.commit_confirmed(
+            apply_cmd,
+            rollback_cmd,
+            confirm_secs,
+            verify_secs,
+            verify_cmd,
+        ))
+    }
+}
+
+fn split_csv_tags(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// 这个文件是不是新 IR 的 blueprint(而非旧 task / inventory / 别的 YAML)。
@@ -243,6 +271,8 @@ pub(crate) async fn destroy_lensed(
         scope.substrate = facts;
         scope.fleet = Some(fleet.clone());
         scope.identify(&fleet_name(host), &host.roles);
+        scope.include_tags = split_csv_tags(target.tags.as_deref());
+        scope.exclude_tags = split_csv_tags(target.skip_tags.as_deref());
         let ctx = MaterialCtx::new(transport, &bp, scope.clone(), blobs.clone(), base_dir(path))
             .with_images(images.clone());
 
@@ -672,6 +702,8 @@ async fn run_on_targets(
             scope.substrate = facts;
             scope.fleet = Some(fleet.clone());
             scope.identify(&fleet_name(host), &host.roles);
+            scope.include_tags = split_csv_tags(target.tags.as_deref());
+            scope.exclude_tags = split_csv_tags(target.skip_tags.as_deref());
             equip_scope(&bp, host, &mut scope).await?;
 
             // 再包上物料解析能力 —— 传输层不该知道"物料"是什么。
@@ -2109,23 +2141,25 @@ fn print_plan_with_diff(
             };
             if let Some(dest) = dest_owned.as_deref() {
                 let desired = if item.ty == "template" {
-                    item.args
-                        .get("material")
-                        .and_then(|v| v.as_str())
-                        .and_then(|mat| ctx.render_material(mat).ok().flatten())
-                        .map(|s| {
-                            (
-                                format!(
-                                    "desired:{mat_name}",
-                                    mat_name = item
-                                        .args
-                                        .get("material")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("template")
-                                ),
-                                s,
-                            )
-                        })
+                    if let Some(mat) = item.args.get("material").and_then(|v| v.as_str()) {
+                        ctx.render_material(mat)
+                            .ok()
+                            .flatten()
+                            .map(|s| (format!("desired:{mat}"), s))
+                    } else if let Some(src) = item.args.get("src").and_then(|v| v.as_str()) {
+                        ctx.render_local(src)
+                            .ok()
+                            .flatten()
+                            .map(|s| (format!("desired:{src}"), s))
+                    } else if let Some(content) = item.args.get("content").and_then(|v| v.as_str())
+                    {
+                        ctx.render_inline(content)
+                            .ok()
+                            .flatten()
+                            .map(|s| ("desired:content".to_string(), s))
+                    } else {
+                        None
+                    }
                 } else if let Some(content) = item.args.get("content").and_then(|v| v.as_str()) {
                     Some(("desired:content".to_string(), content.to_string()))
                 } else if let Some(src) = item.args.get("src").and_then(|v| v.as_str()) {

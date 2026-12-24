@@ -442,6 +442,46 @@ impl Ctx for MaterialCtx<'_> {
             })
     }
 
+    fn render_local(&self, src: &str) -> Result<Option<String>> {
+        let path = self.resolve_local_path(src);
+        let raw = std::fs::read_to_string(&path).with_context(|| {
+            format!(
+                "模板 `src: {src}`:读不到本地文件 {}(相对 blueprint 目录解析)",
+                path.display()
+            )
+        })?;
+        crater_ir::template::render(&raw, &self.scope)
+            .map(Some)
+            .with_context(|| format!("渲染本地模板 `{src}`({})失败", path.display()))
+    }
+
+    fn render_inline(&self, content: &str) -> Result<Option<String>> {
+        crater_ir::template::render(content, &self.scope)
+            .map(Some)
+            .with_context(|| "渲染内联模板 `content:` 失败".to_string())
+    }
+
+    fn reboot_and_wait(&self, timeout_secs: u64, cmd: Option<&str>) -> Result<()> {
+        self.inner.reboot_and_wait(timeout_secs, cmd)
+    }
+
+    fn commit_confirmed(
+        &self,
+        apply_cmd: &str,
+        rollback_cmd: &str,
+        confirm_secs: u64,
+        verify_secs: u64,
+        verify_cmd: Option<&str>,
+    ) -> Result<()> {
+        self.inner.commit_confirmed(
+            apply_cmd,
+            rollback_cmd,
+            confirm_secs,
+            verify_secs,
+            verify_cmd,
+        )
+    }
+
     fn place_material(&self, name: &str, dest: &str) -> Result<()> {
         let plan =
             materials::resolve(self.bp, name, &self.scope).map_err(|e| anyhow::anyhow!("{e}"))?;

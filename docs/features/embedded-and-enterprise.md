@@ -111,6 +111,13 @@ crater-core = { version = "0.3.8", default-features = false, features = ["ssh", 
 - **结构化结果协议**：`shell` 输出行以 `CRATER_RESULT:` 或 `#crater:` 开头（支持 JSON 或 `warning=` / `blocked=` / `reboot_required=true` / `metric.<k>=<v>` / `fact.<k>=<v>`）时，会通过 `Ctx::record_structured` 与 `CRATER_EVENTS` 事件流上报；`blocked=` 会立即阻断失败，`warning=` 返回 `Outcome::Warn`。
 - **`systemd_unit.content`**：支持直接内联整段 unit 文本，按 SHA-256 幂等比对、接入 `plan --diff`，并自动 `systemctl daemon-reload`。
 - **`kernel_cmdline`**：管理 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX`（如 `intel_iommu=on`、`iommu=pt`）并重新生成 GRUB 配置；`observe` 同时核对 `/proc/cmdline`，配置已就位但尚未重启时标注 `reboot_required=true`。
+- **精准依赖图（`deps:`）、资源级重试与标签过滤**：
+  - 声明 `deps: [id]` 时，`lint` 自动校验缺失 id 与循环依赖，`plan`/`converge` 自动按依赖拓扑排序并只对显式依赖传播 `upstream_changed`（避免无关资源变动误触发服务重启）。
+  - 资源支持 `retries` / `retry_delay` 重试，以及 `tags:` 配合 CLI `--tags` / `--skip-tags` 按标签筛选执行。
+- **写前语法校验（`validate:`）与覆盖前备份（`backup: true`）**：`copy` / `template` / `lineinfile` / `blockinfile` / `systemd_unit` 均支持先落临时文件跑校验命令（`%s` 替换为临时路径）通过后再原子替换，并可保留带时间戳备份。
+- **`template` 完整来源**：除 `material:` 外，现已完整支持 `src:`（控制端本地模板）与 `content:`（内联模板），并接入 `plan --diff`。
+- **蓝图层 `reboot` 与 `shell.rollback_cmd`（`commit_confirmed`）**：`reboot` 原语与 `shell` 的 `rollback_cmd` / `confirm_timeout` / `verify_cmd` 通过 `Ctx` → `Executor` 直连 `SshExecutor::reboot_and_wait` / `commit_confirmed`。
+- **高频基线原语与硬件 Facts**：新增 `authorized_key`（支持 Linux 与 Windows OpenSSH 管理员公钥+ACL）、`limits`（`/etc/security/limits.d`）、`modprobe_opts`（`/etc/modprobe.d`）、`package` `state: latest` + `hold: true`；`substrate.*` 事实新增 `cpu_cores`、`mem_mb`、`efi`、`virtualization`。
 
 ## 9. Windows OpenSSH 目标前置条件
 
@@ -160,7 +167,9 @@ icacls.exe $f /inheritance:r /grant "${env:USERNAME}:F" /grant 'SYSTEM:F'
 | 资源类型 | Windows 目标 | 说明 |
 | --- | --- | --- |
 | `file` | 支持 | `state: directory` / `touch` / `absent`（`New-Item` / `Remove-Item`）；`mode` / `owner` / `group` 在 Windows 上不生效 |
-| `copy` | 部分支持 | 观测走 `Get-FileHash`（SHA-256）；内容写入经 SFTP/物料通道；`mode` / `owner` / `group` 与 `destroy` 仍调用 POSIX `chmod` / `chown` / `rm`，Windows 上请不要设置这些字段 |
+| `copy` | 支持 | 观测走 `Get-FileHash`（SHA-256），写入经 SFTP/物料通道，`destroy` 走 `Remove-Item`；`mode`/`owner`/`group` 在 Windows 上跳过 |
+| `lineinfile` / `unarchive` / `fetch` / `wait` | 支持 | 均已接入 PowerShell 原生实现（`Select-String`/`Set-Content`、`Expand-Archive`/`tar.exe`、`Get-FileHash`、`TcpClient`） |
+| `authorized_key` | 支持 | 支持 Linux `~/.ssh/authorized_keys` 与 Windows `C:\ProgramData\ssh\administrators_authorized_keys`（自动配 `icacls` ACL） |
 | `service` | 支持 | `Get-Service` / `Start-Service` / `Stop-Service` / `Restart-Service` / `Set-Service`（启停与开机自启） |
 | `symlink` | 支持 | 创建符号链接通常需要管理员权限或开启开发者模式 |
 | `firewall` | 支持 | Windows 防火墙入站规则（`New-NetFirewallRule`，名称 `Crater-<action>-<proto>-<port>`），按端口/协议/允许或拒绝 |
