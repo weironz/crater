@@ -202,6 +202,24 @@ pub trait Executor: Send + Sync {
         self.run(cmd).await
     }
 
+    /// Trigger a target reboot and wait until a fresh connection observes a new `boot_id`.
+    async fn reboot_and_wait(&self, _timeout_secs: u64, _cmd: Option<&str>) -> crate::Result<()> {
+        anyhow::bail!("此执行器不支持远端重启等待(reboot_and_wait)")
+    }
+
+    /// Transactional `commit confirmed` execution: arm auto-rollback timer, apply, verify
+    /// fresh reachability, then cancel rollback.
+    async fn commit_confirmed(
+        &self,
+        _apply_cmd: &str,
+        _rollback_cmd: &str,
+        _confirm_secs: u64,
+        _verify_secs: u64,
+        _verify_cmd: Option<&str>,
+    ) -> crate::Result<()> {
+        anyhow::bail!("此执行器不支持 commit_confirmed 断连自动回滚")
+    }
+
     /// Write bytes to a file on the target. Default impl streams the content
     /// base64-encoded through `run`, so it works for mocks and minimal targets
     /// without an extra file-transfer channel.
@@ -2121,6 +2139,34 @@ mod ssh {
                 Some(on_line),
             )
             .await
+        }
+
+        async fn reboot_and_wait(&self, timeout_secs: u64, cmd: Option<&str>) -> crate::Result<()> {
+            let opts = RebootOptions {
+                timeout: Duration::from_secs(timeout_secs.max(10)),
+                reboot_cmd: cmd.map(str::to_string),
+                ..RebootOptions::default()
+            };
+            SshExecutor::reboot_and_wait(self, opts).await?;
+            Ok(())
+        }
+
+        async fn commit_confirmed(
+            &self,
+            apply_cmd: &str,
+            rollback_cmd: &str,
+            confirm_secs: u64,
+            verify_secs: u64,
+            verify_cmd: Option<&str>,
+        ) -> crate::Result<()> {
+            let opts = CommitConfirmedOptions {
+                confirm_timeout: Duration::from_secs(confirm_secs.max(5)),
+                verify_timeout: Duration::from_secs(verify_secs.max(5)),
+                verify_cmd: verify_cmd.map(str::to_string),
+                ..CommitConfirmedOptions::default()
+            };
+            SshExecutor::commit_confirmed(self, opts, apply_cmd, rollback_cmd).await?;
+            Ok(())
         }
 
         /// Remote detached async execution + periodic polling + automatic SSH
