@@ -95,7 +95,7 @@ crater verify -f web.blueprint.yaml -i inventory.yaml \
 默认全开：`default = ["ssh", "oci", "http", "state-turso", "vault", "signing"]`。宿主（如 ZeroRack）可按需裁剪，例如关闭 `state-turso` 自备 SQLite `StateStore`：
 
 ```toml
-crater-core = { version = "0.3.8", default-features = false, features = ["ssh", "oci", "http"] }
+crater-core = { version = "0.3.9", default-features = false, features = ["ssh", "oci", "http"] }
 ```
 
 - `crater-core::executor::HostKeyPolicy::Custom` / `HostKeyPolicy::custom(...)`：回调接收 `(host, port, "SHA256:<base64>")` 直连数据库钉扎指纹。
