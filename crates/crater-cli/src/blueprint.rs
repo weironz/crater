@@ -2066,6 +2066,9 @@ fn print_plan_with_diff(
     for item in &p.items {
         let sigil = item.change.sigil();
         say!("  {sigil} {:<44} {}", item.label(), describe(&item.change));
+        if item.observed.get("reboot_required") == Some("true") {
+            say!("       note: 配置已就位,需重启主机后在运行内核生效 (reboot_required)");
+        }
         for f in item.change.fields() {
             say!("       {f}");
             if show_diff
@@ -2087,10 +2090,24 @@ fn print_plan_with_diff(
             }
         }
         if show_diff
-            && matches!(item.ty.as_str(), "template" | "copy")
+            && matches!(item.ty.as_str(), "template" | "copy" | "systemd_unit")
             && matches!(item.change, Change::Create(_) | Change::Update(_))
         {
-            if let Some(dest) = item.args.get("dest").and_then(|v| v.as_str()) {
+            let dest_owned: Option<String> = if item.ty == "systemd_unit" {
+                item.args.get("name").and_then(|v| v.as_str()).map(|n| {
+                    if n.contains('.') {
+                        format!("/etc/systemd/system/{n}")
+                    } else {
+                        format!("/etc/systemd/system/{n}.service")
+                    }
+                })
+            } else {
+                item.args
+                    .get("dest")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            };
+            if let Some(dest) = dest_owned.as_deref() {
                 let desired = if item.ty == "template" {
                     item.args
                         .get("material")

@@ -100,7 +100,17 @@ crater-core = { version = "0.3.8", default-features = false, features = ["ssh", 
 
 - `crater-core::executor::HostKeyPolicy::Custom` / `HostKeyPolicy::custom(...)`：回调接收 `(host, port, "SHA256:<base64>")` 直连数据库钉扎指纹。
 - `crater-core::executor::Executor::run_streaming`：实时逐行回调 `OutputStream::{Stdout, Stderr}`。
+- `crater-core::executor::SshExecutor::reboot_and_wait`：触发远端重启并轮询等待 `boot_id` 变化与 SSH 恢复。
+- `crater-core::executor::SshExecutor::commit_confirmed`：面向网络/防火墙/SSH 变更的定时自回滚事务（先挂目标端回滚定时器，变更后新建 SSH 连接验活成功再取消回滚）。
 - `crater-ir` 保持零 `tokio` / 零网络 / 零数据库 / 同步 `Ctx` 的纯净边界。
+
+## 8.1 脚本原样传递、结构化输出、`systemd_unit.content` 与 `kernel_cmdline`
+
+- **`${}` 转义与 `raw: true`**：模板字符串中可用 `$${` 转义出字面 `${`（`$$` 折叠为单个 `$`）。若内联脚本包含大量 Shell 参数展开（如 `${x:-default}`、`$$`），可直接在 `shell` / `copy` / `systemd_unit` 上声明 `raw: true` 跳过 `${}` 解析。
+- **`shell.script`**：支持指定相对蓝图目录的本地脚本或已声明的 `material:` 名（自动打入离线闭包），控制端原样推送到远端临时路径执行并清理，不走 `${}` 插值。
+- **结构化结果协议**：`shell` 输出行以 `CRATER_RESULT:` 或 `#crater:` 开头（支持 JSON 或 `warning=` / `blocked=` / `reboot_required=true` / `metric.<k>=<v>` / `fact.<k>=<v>`）时，会通过 `Ctx::record_structured` 与 `CRATER_EVENTS` 事件流上报；`blocked=` 会立即阻断失败，`warning=` 返回 `Outcome::Warn`。
+- **`systemd_unit.content`**：支持直接内联整段 unit 文本，按 SHA-256 幂等比对、接入 `plan --diff`，并自动 `systemctl daemon-reload`。
+- **`kernel_cmdline`**：管理 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX`（如 `intel_iommu=on`、`iommu=pt`）并重新生成 GRUB 配置；`observe` 同时核对 `/proc/cmdline`，配置已就位但尚未重启时标注 `reboot_required=true`。
 
 ## 9. Windows OpenSSH 目标前置条件
 

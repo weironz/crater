@@ -277,6 +277,15 @@ impl Ctx for MaterialCtx<'_> {
     fn is_windows(&self) -> bool {
         self.inner.is_windows() || crater_ir::os_shell::is_windows(&self.scope)
     }
+    fn record_structured(&self, result: crater_ir::structured::StructuredResult) {
+        if let Ok(val) = serde_json::to_value(&result) {
+            crate::events::emit(serde_json::json!({
+                "type": "structured_result",
+                "result": val,
+            }));
+        }
+        self.inner.record_structured(result);
+    }
     fn probe(&self, cmd: &str) -> Result<(i32, String)> {
         if self.is_windows() {
             self.inner.probe(&ps_cmd_safe(cmd))
@@ -322,6 +331,13 @@ impl Ctx for MaterialCtx<'_> {
         self.inner
             .put_file(&path, dest)
             .with_context(|| format!("流式推送 {} → {dest}", path.display()))
+    }
+    fn place_script(&self, spec: &str, dest: &str) -> Result<()> {
+        if self.bp.materials.iter().any(|m| m.name == spec) {
+            self.place_material(spec, dest)
+        } else {
+            self.copy_local(spec, dest)
+        }
     }
     fn local_file_digest(&self, src: &str) -> Result<Option<String>> {
         let path = self.resolve_local_path(src);
