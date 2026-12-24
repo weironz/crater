@@ -993,14 +993,25 @@ mod ssh {
     }
 
     /// Build the elevated promote command that creates target parent directories,
-    /// converges file ownership to `--become-user` and its primary group *before*
-    /// moving into place, and atomically replaces `dest`.
+    /// restores readable default permissions (`0644` for new files, preserving the
+    /// existing mode when overwriting an existing file — since the `/tmp` staging
+    /// file is uploaded `0600` to keep secrets private), converges file ownership
+    /// to `--become-user` and its primary group *before* moving into place, and
+    /// atomically replaces `dest`.
     fn build_become_promote_cmd(stage: &str, dest: &str) -> String {
         let q_stage = sh_quote(stage);
         let q_dest = sh_quote(dest);
         format!(
-        "mkdir -p \"$(dirname {q_dest})\" && chown \"$(id -u):$(id -g)\" {q_stage} && mv -f {q_stage} {q_dest}"
-    )
+            "mkdir -p \"$(dirname {q_dest})\" && \
+             if [ -e {q_dest} ]; then \
+               m=$(stat -c '%a' {q_dest} 2>/dev/null || stat -f '%Lp' {q_dest} 2>/dev/null || echo 644); \
+               chmod \"$m\" {q_stage}; \
+             else \
+               chmod 0644 {q_stage}; \
+             fi && \
+             chown \"$(id -u):$(id -g)\" {q_stage} && \
+             mv -f {q_stage} {q_dest}"
+        )
     }
 
     impl SshExecutor {
@@ -1848,9 +1859,223 @@ mod ssh {
             }
             Ok(())
         }
+    }
 
-        /// Run `self.run(cmd)`, automatically reconnecting if the SSH session
-        /// dropped during a long-running async poll loop.
+    /// Configuration for [`SshExecutor::reboot_and_wait`].
+    #[derive(Debug, Clone)]
+    pub struct RebootOptions {
+        /// Maximum time to wait for host to return with a new `boot_id` (default 300s).
+        pub timeout: Duration,
+        /// Initial grace delay after issuing reboot before polling reconnect (default 5s).
+        pub post_reboot_delay: Duration,
+        /// Interval between reconnect attempts (default 3s).
+        pub poll_interval: Duration,
+        /// Optional custom reboot command (defaults to detached `systemctl reboot`/`reboot`).
+        pub reboot_cmd: Option<String>,
+    }
+
+    impl Default for RebootOptions {
+        fn default() -> Self {
+            Self {
+                timeout: Duration::from_secs(300),
+                post_reboot_delay: Duration::from_secs(5),
+                poll_interval: Duration::from_secs(3),
+                reboot_cmd: None,
+            }
+        }
+    }
+
+    /// Result returned by [`SshExecutor::reboot_and_wait`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RebootReport {
+        pub old_boot_id: String,
+        pub new_boot_id: String,
+        pub elapsed: Duration,
+    }
+
+    /// Configuration for [`SshExecutor::commit_confirmed`].
+    #[derive(Debug, Clone)]
+    pub struct CommitConfirmedOptions {
+        /// Seconds before the target automatically runs `rollback_cmd` if unconfirmed (default 60s).
+        pub confirm_timeout: Duration,
+        /// Seconds the controller keeps probing a fresh SSH session before giving up (default 30s).
+        pub verify_timeout: Duration,
+        /// Interval between fresh-SSH verification probes (default 2s).
+        pub poll_interval: Duration,
+        /// Optional post-reconnect verification command that must exit 0 before confirming.
+        pub verify_cmd: Option<String>,
+    }
+
+    impl Default for CommitConfirmedOptions {
+        fn default() -> Self {
+            Self {
+                confirm_timeout: Duration::from_secs(60),
+                verify_timeout: Duration::from_secs(30),
+                poll_interval: Duration::from_secs(2),
+                verify_cmd: None,
+            }
+        }
+    }
+
+    /// Result returned by [`SshExecutor::commit_confirmed`].
+    #[derive(Debug, Clone)]
+    pub struct CommitConfirmedReport {
+        pub confirmed: bool,
+        pub apply_output: Option<CmdOutput>,
+        pub elapsed: Duration,
+    }
+
+    const BOOT_ID_PROBE_CMD: &str =
+        "cat /proc/sys/kernel/random/boot_id 2>/dev/null || uptime -s 2>/dev/null || hostname";
+
+    fn build_detached_reboot_cmd(custom: Option<&str>) -> String {
+        let inner = custom
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("systemctl reboot || reboot || shutdown -r now");
+        format!(
+            "nohup sh -c {} >/dev/null 2>&1 </dev/null &",
+            sh_quote(&format!("sleep 1; {inner}"))
+        )
+    }
+
+    fn build_commit_confirmed_arm_cmd(
+        sentinel: &str,
+        rollback_cmd: &str,
+        confirm_secs: u64,
+    ) -> String {
+        let q_sentinel = sh_quote(sentinel);
+        let timer_body = format!(
+            "sleep {confirm_secs}; if [ ! -f {q_sentinel} ]; then {rollback_cmd}; fi; rm -f {q_sentinel}"
+        );
+        format!(
+            "rm -f {q_sentinel} && nohup sh -c {} >/dev/null 2>&1 </dev/null &",
+            sh_quote(&timer_body)
+        )
+    }
+
+    /// Run `self.run(cmd)`, automatically reconnecting if the SSH session
+    /// dropped during a long-running async poll loop.
+    impl SshExecutor {
+        /// Trigger a target reboot and wait until a fresh SSH session observes a
+        /// different `boot_id` (proving the host actually rebooted and came back).
+        pub async fn reboot_and_wait(&self, opts: RebootOptions) -> crate::Result<RebootReport> {
+            let started = std::time::Instant::now();
+            let old_out = self.run(BOOT_ID_PROBE_CMD).await?;
+            let old_boot_id = old_out.stdout.trim().to_string();
+            if old_boot_id.is_empty() {
+                anyhow::bail!("reboot_and_wait: 无法读取目标机当前 boot_id");
+            }
+
+            let reboot_cmd = build_detached_reboot_cmd(opts.reboot_cmd.as_deref());
+            // The reboot command itself may sever the SSH channel; ignore transport drop.
+            let _ = self.run(&reboot_cmd).await;
+
+            if !opts.post_reboot_delay.is_zero() {
+                tokio::time::sleep(opts.post_reboot_delay).await;
+            }
+
+            let deadline = started + opts.timeout;
+            let poll = opts.poll_interval.max(Duration::from_millis(200));
+            loop {
+                if self.reconnect().await.is_ok() {
+                    if let Ok(out) = self.run(BOOT_ID_PROBE_CMD).await {
+                        let new_boot_id = out.stdout.trim().to_string();
+                        if !new_boot_id.is_empty() && new_boot_id != old_boot_id {
+                            return Ok(RebootReport {
+                                old_boot_id,
+                                new_boot_id,
+                                elapsed: started.elapsed(),
+                            });
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "reboot_and_wait 超时({}s):目标机未恢复或 boot_id 未变化({old_boot_id})",
+                        opts.timeout.as_secs()
+                    );
+                }
+                tokio::time::sleep(poll).await;
+            }
+        }
+
+        /// Transactional `commit confirmed` helper for risky network/firewall/SSH changes:
+        /// 1. Arms a detached target-side timer that executes `rollback_cmd` after `confirm_timeout`
+        ///    unless a sentinel file is touched.
+        /// 2. Runs `apply_cmd` (a mid-apply SSH drop is tolerated).
+        /// 3. Establishes a **fresh** SSH connection (plus optional `verify_cmd`) within
+        ///    `verify_timeout`, and touches the sentinel to cancel rollback.
+        pub async fn commit_confirmed(
+            &self,
+            opts: CommitConfirmedOptions,
+            apply_cmd: &str,
+            rollback_cmd: &str,
+        ) -> crate::Result<CommitConfirmedReport> {
+            let started = std::time::Instant::now();
+            let tok = unique_token();
+            let sentinel = format!("/tmp/.crater-confirm-{tok}");
+            let confirm_secs = opts.confirm_timeout.as_secs().max(5);
+
+            let arm = self
+                .run(&build_commit_confirmed_arm_cmd(
+                    &sentinel,
+                    rollback_cmd,
+                    confirm_secs,
+                ))
+                .await?;
+            if !arm.ok() {
+                anyhow::bail!(
+                    "commit_confirmed: 挂载自动回滚定时器失败(code {}):{}",
+                    arm.code,
+                    arm.stderr.trim()
+                );
+            }
+
+            // Network/SSH/firewall apply may legitimately drop the current connection.
+            let apply_output = self.run(apply_cmd).await.ok();
+
+            let deadline = started + opts.verify_timeout;
+            let poll = opts.poll_interval.max(Duration::from_millis(200));
+            let q_sentinel = sh_quote(&sentinel);
+            loop {
+                if let Ok(fresh) = Self::connect_with_options(
+                    &self.endpoint.host,
+                    self.endpoint.port,
+                    &self.endpoint.user,
+                    &self.endpoint.auth,
+                    self.endpoint.options.clone(),
+                )
+                .await
+                {
+                    let verify_ok = match opts.verify_cmd.as_deref() {
+                        Some(vcmd) => fresh.run(vcmd).await.map(|o| o.ok()).unwrap_or(false),
+                        None => true,
+                    };
+                    if verify_ok {
+                        let confirm = fresh.run(&format!("touch {q_sentinel}")).await;
+                        if confirm.map(|o| o.ok()).unwrap_or(false) {
+                            let _ = self.reconnect().await;
+                            return Ok(CommitConfirmedReport {
+                                confirmed: true,
+                                apply_output,
+                                elapsed: started.elapsed(),
+                            });
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "commit_confirmed 验活超时({}s):无法建立新 SSH 连接或校验未通过,目标机将在约 {confirm_secs}s 后自动执行回滚",
+                        opts.verify_timeout.as_secs()
+                    );
+                }
+                tokio::time::sleep(poll).await;
+            }
+        }
+    }
+
+    impl SshExecutor {
         async fn run_with_reconnect(
             &self,
             cmd: &str,
@@ -2341,9 +2566,15 @@ mod ssh {
         #[test]
         fn become_promote_cmd_converges_owner_and_group_before_move() {
             let cmd = build_become_promote_cmd("/tmp/.crater-stage-1", "/root/app dir/run's.sh");
+            let chmod_idx = cmd.find("chmod 0644").unwrap();
             let chown_idx = cmd.find("chown \"$(id -u):$(id -g)\"").unwrap();
             let mv_idx = cmd.find("mv -f").unwrap();
+            assert!(chmod_idx < chown_idx, "must set mode before chown: {cmd}");
             assert!(chown_idx < mv_idx, "must chown before mv: {cmd}");
+            assert!(
+                cmd.contains("if [ -e '/root/app dir/run'\\''s.sh' ]"),
+                "must preserve existing file mode when overwriting: {cmd}"
+            );
             assert!(
                 cmd.contains("mkdir -p \"$(dirname '/root/app dir/run'\\''s.sh')\""),
                 "{cmd}"
@@ -2394,13 +2625,31 @@ mod ssh {
                 &policy
             ));
         }
+        #[test]
+        fn reboot_and_commit_confirmed_builders_detach_and_quote_cleanly() {
+            let rb = build_detached_reboot_cmd(None);
+            assert!(rb.starts_with("nohup sh -c "), "{rb}");
+            assert!(rb.contains("systemctl reboot"), "{rb}");
+            assert!(rb.ends_with(" &"), "{rb}");
+
+            let arm = build_commit_confirmed_arm_cmd(
+                "/tmp/.crater-confirm-1",
+                "nmcli con up 'bond0'",
+                45,
+            );
+            assert!(arm.contains("rm -f '/tmp/.crater-confirm-1'"), "{arm}");
+            assert!(arm.contains("sleep 45;"), "{arm}");
+            assert!(arm.contains("nmcli con up"), "{arm}");
+            assert!(arm.ends_with(" &"), "{arm}");
+        }
     }
 }
 
 #[cfg(feature = "ssh")]
 pub use ssh::{
-    verify_host_key_with_policy, BecomeConfig, HostKeyPolicy, HostKeyVerifier, RetryPolicy,
-    SshAuth, SshExecutor, SshJump, SshOptions,
+    verify_host_key_with_policy, BecomeConfig, CommitConfirmedOptions, CommitConfirmedReport,
+    HostKeyPolicy, HostKeyVerifier, RebootOptions, RebootReport, RetryPolicy, SshAuth, SshExecutor,
+    SshJump, SshOptions,
 };
 
 #[cfg(test)]
