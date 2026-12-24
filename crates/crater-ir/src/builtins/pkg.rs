@@ -476,27 +476,82 @@ impl ResourceType for Shell {
         match probe {
             None => Change::Unknown("裸 shell 没有 `check:` 或 `creates:`,无法预演".into()),
             Some(_) if input.observed.present => Change::Ok,
-            Some(_) => Change::Create(vec![FieldDiff::set(
-                "cmd",
-                truncate(arg_str_opt(input.args, "cmd").unwrap_or_default()),
-            )]),
+            Some(_) => {
+                if let Some(script) = arg_str_opt(input.args, "script") {
+                    Change::Create(vec![FieldDiff::set("script", truncate(script))])
+                } else {
+                    Change::Create(vec![FieldDiff::set(
+                        "cmd",
+                        truncate(arg_str_opt(input.args, "cmd").unwrap_or_default()),
+                    )])
+                }
+            }
         }
     }
     fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _c: &Change) -> Result<Outcome> {
-        let cmd = arg_str(args, "cmd")?;
-        let full = match arg_str_opt(args, "chdir") {
-            Some(d) => format!("cd {} && {cmd}", sh(d)),
-            None => cmd.to_string(),
-        };
-        let command = with_env(args, &full);
-        if let Some(timeout) = args.get("async").and_then(Yaml::as_u64).filter(|&t| t > 0) {
-            let poll = args.get("poll").and_then(Yaml::as_u64).unwrap_or(10).max(1);
-            let (code, out) = ctx.run_async(&command, timeout, poll)?;
-            if code != 0 {
-                anyhow::bail!("命令失败(exit {code}):{command}\n{}", out.trim());
+        let command = if let Some(script) = arg_str_opt(args, "script") {
+            let tok = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let remote_tmp = if ctx.is_windows() {
+                format!("C:\\Windows\\Temp\\.crater-script-{tok:x}.ps1")
+            } else {
+                format!("/tmp/.crater-script-{tok:x}.sh")
+            };
+            ctx.place_script(script, &remote_tmp)?;
+            if ctx.is_windows() {
+                let p = crate::os_shell::ps_quote(&remote_tmp);
+                let cd = match arg_str_opt(args, "chdir") {
+                    Some(d) => format!(
+                        "Set-Location -LiteralPath {}; ",
+                        crate::os_shell::ps_quote(d)
+                    ),
+                    None => String::new(),
+                };
+                format!(
+                    "$__rc = 0; try {{ {cd}& {p}; if ($LASTEXITCODE) {{ $__rc = $LASTEXITCODE }} }} catch {{ Write-Error $_; $__rc = 1 }} finally {{ Remove-Item -LiteralPath {p} -Force -ErrorAction SilentlyContinue }}; exit $__rc"
+                )
+            } else {
+                let q_tmp = sh(&remote_tmp);
+                let inner = format!(
+                    "chmod +x {q_tmp} && if head -n1 {q_tmp} | grep -q '^#!'; then {q_tmp}; else sh {q_tmp}; fi"
+                );
+                let full = match arg_str_opt(args, "chdir") {
+                    Some(d) => format!("cd {} && {{ {inner}; }}", sh(d)),
+                    None => inner,
+                };
+                let with_e = with_env(args, &full);
+                format!("_rc=0; {{ {with_e}; }} || _rc=$?; rm -f {q_tmp}; exit $_rc")
             }
         } else {
-            run_ok(ctx, &command)?;
+            let cmd = arg_str(args, "cmd")?;
+            let full = match arg_str_opt(args, "chdir") {
+                Some(d) => format!("cd {} && {cmd}", sh(d)),
+                None => cmd.to_string(),
+            };
+            with_env(args, &full)
+        };
+
+        let (code, out) =
+            if let Some(timeout) = args.get("async").and_then(Yaml::as_u64).filter(|&t| t > 0) {
+                let poll = args.get("poll").and_then(Yaml::as_u64).unwrap_or(10).max(1);
+                ctx.run_async(&command, timeout, poll)?
+            } else {
+                ctx.run(&command)?
+            };
+        let structured = crate::structured::parse_structured_output(&out).with_source("shell");
+        if !structured.is_empty() {
+            ctx.record_structured(structured.clone());
+        }
+        if let Some(reason) = structured.blocked {
+            anyhow::bail!("shell 报告阻断: {reason}");
+        }
+        if code != 0 {
+            anyhow::bail!("命令失败(exit {code}):{command}\n{}", out.trim());
+        }
+        if !structured.warnings.is_empty() {
+            return Ok(Outcome::Warn);
         }
         Ok(Outcome::Changed)
     }
@@ -1039,5 +1094,61 @@ mod tests {
                 5
             )]
         );
+    }
+
+    #[test]
+    fn shell_raw_flag_preserves_bash_parameter_expansion_verbatim() {
+        let bp = crate::parse::blueprint_from_str(
+            "name: raw-demo\nresources:\n  - shell:\n      raw: true\n      cmd: 'echo ${FOO:-default} $$'\n      check: 'test -n \"${BAR:-ok}\"'\n",
+        )
+        .unwrap();
+        assert!(crate::lint::errors(&crate::lint::lint(&bp)).is_empty());
+        let resolved = crate::eval::Scope::default()
+            .resolve_args(&bp.resources[0].args)
+            .unwrap();
+        assert_eq!(
+            resolved.get("cmd").and_then(Yaml::as_str),
+            Some("echo ${FOO:-default} $$")
+        );
+        assert_eq!(
+            resolved.get("check").and_then(Yaml::as_str),
+            Some("test -n \"${BAR:-ok}\"")
+        );
+    }
+
+    #[test]
+    fn shell_script_places_executes_cleans_up_and_records_structured_output() {
+        let ctx = FakeCtx::new().on(
+            "chmod +x",
+            0,
+            "done\nCRATER_RESULT: {\"warning\":\"check nic\",\"metrics\":{\"gbps\":100}}\n",
+        );
+        let a = args(&[
+            ("script", Yaml::from("scripts/tune.sh")),
+            ("check", Yaml::from("test -f /var/run/tuned")),
+        ]);
+        let outcome = Shell.apply(&ctx, &a, &Change::Create(vec![])).unwrap();
+        assert_eq!(outcome, Outcome::Warn);
+        let calls = ctx.calls();
+        assert!(
+            matches!(&calls[0], crate::ctx::Call::Place(spec, dest) if spec == "scripts/tune.sh" && dest.starts_with("/tmp/.crater-script-")),
+            "{calls:?}"
+        );
+        assert!(
+            calls[1].text().contains("rm -f '/tmp/.crater-script-"),
+            "{calls:?}"
+        );
+        let sr = ctx.structured_results();
+        assert_eq!(sr.len(), 1);
+        assert_eq!(sr[0].warnings, vec!["check nic"]);
+        assert_eq!(sr[0].metrics["gbps"], serde_json::json!(100));
+    }
+
+    #[test]
+    fn shell_structured_blocked_fails_apply_loudly() {
+        let ctx = FakeCtx::new().on("echo", 0, "#crater: blocked=peer link down\n");
+        let a = args(&[("cmd", Yaml::from("echo hi"))]);
+        let err = Shell.apply(&ctx, &a, &Change::Create(vec![])).unwrap_err();
+        assert!(err.to_string().contains("peer link down"), "{err}");
     }
 }

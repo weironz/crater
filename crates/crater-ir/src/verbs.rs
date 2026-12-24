@@ -199,6 +199,11 @@ pub trait Ctx: Send + Sync {
         self.put_file(std::path::Path::new(src), dest)
     }
 
+    /// 把脚本 `spec`(已声明的物料名,或相对蓝图目录的本地脚本路径)原样推送到目标 `dest`。
+    fn place_script(&self, spec: &str, dest: &str) -> anyhow::Result<()> {
+        self.copy_local(spec, dest)
+    }
+
     /// 计算控制端本地文件 `src` 的 sha256 摘要(供 `copy: { src: ... }` plan 幂等比对)。
     fn local_file_digest(&self, _src: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
@@ -243,6 +248,10 @@ pub trait Ctx: Send + Sync {
     fn is_windows(&self) -> bool {
         false
     }
+
+    /// Record structured output emitted by a resource (`shell` `CRATER_RESULT:` / `#crater:`
+    /// lines or `kernel_cmdline` `reboot_required`). Default no-op preserves compatibility.
+    fn record_structured(&self, _result: crate::structured::StructuredResult) {}
 }
 
 /// 资源类型的契约。

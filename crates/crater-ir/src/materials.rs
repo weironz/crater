@@ -278,6 +278,13 @@ pub fn referenced_names(bp: &Blueprint) -> Vec<String> {
                 }
             }
         }
+        // `shell.script:` 既可以是相对蓝图目录的本地路径,也可以引用已声明的物料名;
+        // 若名字在 `materials:` 中声明过,一并收入离线闭包烘焙清单。
+        if let Some(crate::ir::Value::Lit(Yaml::String(n))) = args.get("script") {
+            if bp.materials.iter().any(|m| m.name == *n) {
+                push(n);
+            }
+        }
     };
 
     for r in &bp.resources {

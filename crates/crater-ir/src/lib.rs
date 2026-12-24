@@ -26,6 +26,7 @@ pub mod schema;
 pub mod selector;
 pub mod stack;
 pub mod state;
+pub mod structured;
 pub mod template;
 pub mod types;
 pub mod verbs;

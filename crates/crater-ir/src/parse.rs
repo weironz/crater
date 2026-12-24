@@ -299,12 +299,18 @@ fn split_entry<'a>(
 fn module_args(ty: &str, raw: &Y) -> Result<Args> {
     match raw {
         Y::Mapping(m) => {
+            let is_raw = m.get(Y::from("raw")).and_then(|v| v.as_bool()) == Some(true);
             let mut args = Args::new();
             for (k, v) in m {
                 let key = k
                     .as_str()
                     .ok_or_else(|| Error::parse(format!("模块 `{ty}`:参数名必须是字符串")))?;
-                args.insert(key.to_string(), value_from_yaml(v)?);
+                let val = if is_raw && matches!(key, "cmd" | "check" | "content") {
+                    Value::Lit(v.clone())
+                } else {
+                    value_from_yaml(v)?
+                };
+                args.insert(key.to_string(), val);
             }
             Ok(args)
         }

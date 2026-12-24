@@ -339,6 +339,10 @@ impl ResourceType for SystemdUnit {
                 fields,
             });
         }
+        if arg_str_opt(args, "content").is_some() {
+            let actual = crate::builtins::copy::sha256_hex(&out);
+            return Ok(Observed::present([("sha256", actual)]));
+        }
         // 只解析我们会写的那几项 —— 别人手改的其它字段不该被我们判成"漂移"。
         let mut fields = std::collections::BTreeMap::new();
         for line in out.lines() {
@@ -388,6 +392,25 @@ impl ResourceType for SystemdUnit {
                 ),
             };
         }
+        if let Some(content) = arg_str_opt(input.args, "content") {
+            if !input.observed.present {
+                return Change::Create(vec![FieldDiff::set(
+                    "unit",
+                    format!("{} 字节内联", content.len()),
+                )]);
+            }
+            let want = crate::builtins::copy::sha256_hex(content);
+            let have = input.observed.get("sha256").unwrap_or("?");
+            return if have == want {
+                Change::Ok
+            } else {
+                Change::Update(vec![FieldDiff::change(
+                    "unit",
+                    &have[..12.min(have.len())],
+                    &want[..12.min(want.len())],
+                )])
+            };
+        }
         let desired = rendered_fields(input.args);
         if !input.observed.present {
             return Change::Create(
@@ -415,6 +438,8 @@ impl ResourceType for SystemdUnit {
         let path = unit_path(args)?;
         if let Some(m) = arg_str_opt(args, "from_material") {
             ctx.place_material(m, &path)?;
+        } else if let Some(content) = arg_str_opt(args, "content") {
+            ctx.write_file(&path, content)?;
         } else {
             ctx.write_file(&path, &render_unit(args))?;
         }
@@ -836,5 +861,61 @@ mod absence_tests {
         let ctx = FakeCtx::new().on("systemctl stop", 1, "Job for x.service failed");
         let obs = Observed::present([("active", "active".into()), ("enabled", "".into())]);
         assert!(Service.destroy(&ctx, &args("x"), &obs).is_err());
+    }
+
+    #[test]
+    fn systemd_unit_inline_content_supports_observe_diff_and_apply() {
+        let content = "[Unit]\nDescription=custom\nBefore=network-online.target\n\
+                       [Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\n\
+                       [Install]\nWantedBy=multi-user.target\n";
+        let mut a = ResolvedArgs::new();
+        a.insert("name".into(), Yaml::from("custom-init"));
+        a.insert("content".into(), Yaml::from(content));
+
+        let ctx = FakeCtx::new().on("systemctl daemon-reload", 0, "");
+        let obs = SystemdUnit.observe(&ctx, &a).unwrap();
+        assert!(!obs.present);
+        let diff = SystemdUnit.diff(&DiffInput {
+            args: &a,
+            observed: &obs,
+            upstream_changed: false,
+        });
+        assert!(matches!(diff, Change::Create(_)), "{diff:?}");
+        assert_eq!(
+            SystemdUnit.apply(&ctx, &a, &diff).unwrap(),
+            Outcome::Changed
+        );
+        assert_eq!(
+            ctx.written_file("/etc/systemd/system/custom-init.service")
+                .as_deref(),
+            Some(content)
+        );
+
+        let matching =
+            FakeCtx::new().on("cat '/etc/systemd/system/custom-init.service'", 0, content);
+        let obs_ok = SystemdUnit.observe(&matching, &a).unwrap();
+        assert_eq!(
+            SystemdUnit.diff(&DiffInput {
+                args: &a,
+                observed: &obs_ok,
+                upstream_changed: false,
+            }),
+            Change::Ok
+        );
+
+        let drifted = FakeCtx::new().on(
+            "cat '/etc/systemd/system/custom-init.service'",
+            0,
+            "[Unit]\nDescription=old\n",
+        );
+        let obs_drift = SystemdUnit.observe(&drifted, &a).unwrap();
+        assert!(matches!(
+            SystemdUnit.diff(&DiffInput {
+                args: &a,
+                observed: &obs_drift,
+                upstream_changed: false,
+            }),
+            Change::Update(_)
+        ));
     }
 }

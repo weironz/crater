@@ -215,6 +215,7 @@ pub static BUILTINS: &[BuiltinType] = &[
     t!("copy", Resource, "把内容放到目标路径;幂等靠内容寻址(sha256)而非时间戳", [
         f!("dest", Path, req, "目标路径"),
         f!("content", Str, one_of "来源", "内联文本,可含 ${} 插值"),
+        f!("raw", Bool, opt, "跳过 ${} 模板解析,原样传递 content"),
         f!("src", Path, one_of "来源", "控制端文件(相对 blueprint 目录或绝对路径,流式 SFTP 推送)"),
         f!("material", Material, one_of "来源", "materials: 里声明的物料名"),
         f!("mode", Mode, opt, "权限,带引号八进制"),
@@ -261,7 +262,9 @@ pub static BUILTINS: &[BuiltinType] = &[
     t!("systemd_unit", Resource, "安装 systemd unit 文件(自动 daemon-reload)", [
         f!("name", Str, req, "unit 名,可省 .service 后缀"),
         f!("from_material", Material, one_of "来源", "整份 unit 来自物料"),
+        f!("content", Str, one_of "来源", "内联整段 unit 文本"),
         f!("exec_start", Str, one_of "来源", "由字段渲染 unit 时的 ExecStart"),
+        f!("raw", Bool, opt, "跳过 ${} 模板解析,原样传递 content"),
         f!("description", Str, opt, "[Unit] Description"),
         f!("after", List, opt, "[Unit] After"),
         f!("wants", List, opt, "[Unit] Wants"),
@@ -316,6 +319,12 @@ pub static BUILTINS: &[BuiltinType] = &[
         f!("persist", Bool, opt, "写入 /etc/modules-load.d/,默认 true"),
     ], free: "load",
       note: "退役只撤持久化,不 rmmod —— 别的东西可能正用着这些模块。"),
+    t!("kernel_cmdline", Resource, "内核启动参数(GRUB_CMDLINE_LINUX,如 iommu=pt;需重启后生效)", [
+        f!("params", List, req, "内核启动参数列表,如 [intel_iommu=on, iommu=pt]"),
+        f!("state", enum ["present", "absent"], Optional, "默认 present"),
+        f!("grub_file", Path, opt, "GRUB 默认配置文件路径,默认 /etc/default/grub"),
+    ], free: "params",
+      note: "observe 同时对比 GRUB 配置文件与 /proc/cmdline;配置已就位但内核尚未重启生效时标注 reboot_required=true。"),
     t!("sysctl", Resource, "内核参数", [
         f!("set", Map, one_of "来源", "键值表,如 {net.ipv4.ip_forward: 1}"),
         f!("from_material", Material, one_of "来源", "整份 sysctl 配置来自物料"),
@@ -431,10 +440,12 @@ pub static BUILTINS: &[BuiltinType] = &[
               flags[].name 禁插值,于是 lint 能静态枚举这条命令的全部展开形态。\
               argv 逐 token 转义,注入与引号事故一并根治。",
       see: ["shell"]),
-    t!("shell", Procedural, "逃生舱:一条自由 shell 命令", [
-        f!("cmd", Str, req, "命令行(过 shell)"),
+    t!("shell", Procedural, "逃生舱:一条自由 shell 命令或脚本", [
+        f!("cmd", Str, one_of "执行体", "命令行(过 shell)"),
+        f!("script", Str, one_of "执行体", "脚本路径(相对蓝图目录)或物料名,原样传递不解析 ${}"),
+        f!("raw", Bool, opt, "跳过 ${} 模板解析,原样传递 cmd 与 check"),
         f!("check", Str, opt, "幂等探针:退出 0 即视为已完成"),
-        f!("env", Map, opt, "环境变量;check 与 cmd 共享"),
+        f!("env", Map, opt, "环境变量;check 与 cmd/script 共享"),
         f!("chdir", Path, opt, "工作目录"),
         f!("creates", Path, opt, "幂等探针:此路径存在即跳过"),
         f!("async", Int, opt, "超长任务异步超时(秒):>0 时在远端后台运行并轮询防断连"),

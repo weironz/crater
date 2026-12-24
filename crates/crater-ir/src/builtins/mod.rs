@@ -34,6 +34,7 @@ pub fn get(name: &str) -> Option<&'static dyn ResourceType> {
         "time_sync" => Some(&host::TimeSync),
         "swap" => Some(&host::Swap),
         "kernel_modules" => Some(&host::KernelModules),
+        "kernel_cmdline" => Some(&host::KernelCmdline),
         "sysctl" => Some(&host::Sysctl),
         "user" => Some(&host::User),
         "group" => Some(&host::Group),

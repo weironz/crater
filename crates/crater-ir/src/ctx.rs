@@ -89,6 +89,7 @@ pub struct FakeCtx {
     // Mutex 而不是 RefCell:`Ctx` 要求 Send + Sync(并发调度会跨线程借它)。
     log: Mutex<Vec<Call>>,
     files: Mutex<BTreeMap<String, String>>,
+    structured: Mutex<Vec<crate::structured::StructuredResult>>,
     windows: bool,
 }
 
@@ -121,6 +122,7 @@ impl FakeCtx {
             responses: Vec::new(),
             log: Mutex::new(Vec::new()),
             files: Mutex::new(BTreeMap::new()),
+            structured: Mutex::new(Vec::new()),
             windows: false,
         }
     }
@@ -152,6 +154,9 @@ impl FakeCtx {
     }
     pub fn written_file(&self, path: &str) -> Option<String> {
         self.files.lock().unwrap().get(path).cloned()
+    }
+    pub fn structured_results(&self) -> Vec<crate::structured::StructuredResult> {
+        self.structured.lock().unwrap().clone()
     }
     pub fn reset_log(&self) {
         self.log.lock().unwrap().clear();
@@ -252,6 +257,16 @@ impl Ctx for FakeCtx {
             .unwrap()
             .push(Call::Place(name.to_string(), dest.to_string()));
         Ok(())
+    }
+    fn place_script(&self, spec: &str, dest: &str) -> anyhow::Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(Call::Place(spec.to_string(), dest.to_string()));
+        Ok(())
+    }
+    fn record_structured(&self, result: crate::structured::StructuredResult) {
+        self.structured.lock().unwrap().push(result);
     }
 }
 

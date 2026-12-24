@@ -727,16 +727,24 @@ impl ResourceType for TimeSync {
         let cmd = format!(
             "timedatectl show -p NTP --value; printf '{SEP}'; \
              timedatectl show -p NTPSynchronized --value; printf '{SEP}'; \
-             cat {} 2>/dev/null | grep -i '^NTP=' | head -1 | cut -d= -f2-",
+             cat {} 2>/dev/null | grep -i '^NTP=' | head -1 | cut -d= -f2-; printf '{SEP}'; \
+             {{ timedatectl show-timesync -p SystemNTPServers --value 2>/dev/null \
+                || chronyc -n sources 2>/dev/null | awk 'NR>2 {{print $2}}' | paste -sd' ' - \
+                || true; }}",
             sh(TIMESYNC_DROPIN)
         );
         let (_, out) = ctx.probe(&cmd)?;
         let p: Vec<&str> = out.split(SEP).collect();
-        Ok(Observed::present([
+        let mut obs = Observed::present([
             ("enabled", p.first().unwrap_or(&"").trim().to_string()),
             ("synced", p.get(1).unwrap_or(&"").trim().to_string()),
             ("servers", p.get(2).unwrap_or(&"").trim().to_string()),
-        ]))
+        ]);
+        if let Some(rt) = p.get(3) {
+            obs.fields
+                .insert("runtime_servers".to_string(), rt.trim().to_string());
+        }
+        Ok(obs)
     }
 
     fn diff(&self, input: &DiffInput) -> Change {
@@ -766,6 +774,27 @@ impl ResourceType for TimeSync {
                 &want_servers,
             ));
         }
+        // 以服务实际加载的 NTP 源为准:即便 drop-in 文件内容对了,若文件权限为 0600
+        // 导致 systemd-timesyncd 读不到或尚未重载,runtime_servers 会为空或不含期望源。
+        if want_on && is_on && !want_servers.is_empty() && fields.is_empty() {
+            if let Some(rt) = obs.get("runtime_servers") {
+                let loaded: std::collections::BTreeSet<&str> = rt.split_whitespace().collect();
+                let all_loaded = want_servers
+                    .split_whitespace()
+                    .all(|srv| loaded.contains(srv));
+                if !all_loaded {
+                    fields.push(FieldDiff::change(
+                        "runtime_servers",
+                        if rt.is_empty() {
+                            "(未加载/系统默认)"
+                        } else {
+                            rt
+                        },
+                        &want_servers,
+                    ));
+                }
+            }
+        }
         // 已启用但**还没同步上**:这不是"配置不对",是"还没到位"。
         // 报出来而不是当绿灯 —— 否则跨主机计时的判据会建立在流沙上。
         if want_on && is_on && !synced && fields.is_empty() {
@@ -788,6 +817,8 @@ impl ResourceType for TimeSync {
                 &format!("mkdir -p \"$(dirname {})\"", sh(TIMESYNC_DROPIN)),
             )?;
             ctx.write_file(TIMESYNC_DROPIN, &format!("[Time]\nNTP={servers}\n"))?;
+            // 显式保证 0644:systemd-timesyncd 以非 root 用户运行,0600 会导致静默回退系统默认源。
+            run_ok(ctx, &format!("chmod 0644 {}", sh(TIMESYNC_DROPIN)))?;
         }
         run_ok(
             ctx,
@@ -798,9 +829,10 @@ impl ResourceType for TimeSync {
         )?;
         if want_on {
             // 改了服务器就得重启守护进程,否则新配置要等下一次轮换才生效。
-            // 刻意**不**校验退出码:有的系统用 chrony 而非 timesyncd,那里这条
-            // 命令本就该失败,而 `set-ntp true` 已经把同步打开了。
-            let _ = ctx.run("systemctl restart systemd-timesyncd 2>/dev/null || true")?;
+            // 仅当 systemd-timesyncd 存在时重启;用 chrony 的系统静默跳过。
+            let _ = ctx.run(
+                "if systemctl cat systemd-timesyncd >/dev/null 2>&1; then systemctl restart systemd-timesyncd; fi",
+            )?;
         }
 
         if want_on && arg_bool(args, "wait").unwrap_or(false) {
@@ -1049,5 +1081,331 @@ mod time_tests {
         let ctx = ts("yes", "yes", "");
         TimeSync.observe(&ctx, &ResolvedArgs::new()).unwrap();
         assert!(ctx.writes().is_empty(), "{:?}", ctx.writes());
+    }
+
+    #[test]
+    fn time_sync_flags_unloaded_runtime_servers_even_when_dropin_matches() {
+        let ctx = FakeCtx::new().on("timedatectl", 0, "yes\u{1}yes\u{1}10.0.0.1\u{1}");
+        let mut a = ResolvedArgs::new();
+        a.insert(
+            "servers".into(),
+            serde_yaml::from_str("[10.0.0.1]").unwrap(),
+        );
+        let obs = TimeSync.observe(&ctx, &a).unwrap();
+        match diff_of(&TimeSync, &a, &obs) {
+            Change::Update(fs) => {
+                assert!(fs.iter().any(|f| f.field == "runtime_servers"), "{fs:?}");
+            }
+            other => panic!("expected runtime_servers drift, got {other:?}"),
+        }
+    }
+}
+
+// ================================================================ kernel_cmdline
+
+const DEFAULT_GRUB_FILE: &str = "/etc/default/grub";
+
+/// `kernel_cmdline` —— 内核启动参数(`GRUB_CMDLINE_LINUX`,如 `iommu=pt` / `intel_iommu=on`)。
+///
+/// `observe` 同时对比 GRUB 配置文件与 `/proc/cmdline`:配置已落盘但内核尚未重启生效时
+/// 在观测字段中标注 `reboot_required=true`,而 `apply` 落盘后同样通过结构化事件上报。
+pub struct KernelCmdline;
+
+fn grub_file_of(args: &ResolvedArgs) -> &str {
+    arg_str_opt(args, "grub_file").unwrap_or(DEFAULT_GRUB_FILE)
+}
+
+fn desired_cmdline_params(args: &ResolvedArgs) -> Vec<String> {
+    match args.get("params") {
+        Some(crate::eval::Yaml::Sequence(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(crate::eval::Yaml::String(s)) => s.split_whitespace().map(str::to_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_grub_var(content: &str, var: &str) -> Vec<String> {
+    let prefix = format!("{var}=");
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            let unquoted = rest.trim().trim_matches('"').trim_matches('\'');
+            return unquoted.split_whitespace().map(str::to_string).collect();
+        }
+    }
+    Vec::new()
+}
+
+fn update_grub_cmdline_content(content: &str, params: &[String], want_present: bool) -> String {
+    let mut existing = parse_grub_var(content, "GRUB_CMDLINE_LINUX");
+    if want_present {
+        for p in params {
+            if !existing.iter().any(|e| e == p) {
+                existing.push(p.clone());
+            }
+        }
+    } else {
+        existing.retain(|e| !params.iter().any(|p| p == e));
+    }
+    let new_line = format!("GRUB_CMDLINE_LINUX=\"{}\"", existing.join(" "));
+    let mut found = false;
+    let mut lines: Vec<String> = content
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("GRUB_CMDLINE_LINUX=") {
+                found = true;
+                new_line.clone()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(new_line);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+const REGEN_GRUB_CMD: &str = "\
+if command -v update-grub >/dev/null 2>&1; then \
+  update-grub; \
+elif command -v grub2-mkconfig >/dev/null 2>&1; then \
+  if [ -d /sys/firmware/efi ] && [ -f /boot/efi/EFI/redhat/grub.cfg ]; then \
+    grub2-mkconfig -o /boot/efi/EFI/redhat/grub.cfg; \
+  else \
+    grub2-mkconfig -o /boot/grub2/grub.cfg; \
+  fi; \
+elif command -v grub-mkconfig >/dev/null 2>&1; then \
+  grub-mkconfig -o /boot/grub/grub.cfg; \
+fi";
+
+impl ResourceType for KernelCmdline {
+    fn name(&self) -> &'static str {
+        "kernel_cmdline"
+    }
+
+    fn observe(&self, ctx: &dyn Ctx, args: &ResolvedArgs) -> Result<Observed> {
+        let grub = grub_file_of(args);
+        let cmd = format!(
+            "cat {} 2>/dev/null; printf '{SEP}'; cat /proc/cmdline 2>/dev/null || true",
+            sh(grub)
+        );
+        let (_, out) = ctx.probe(&cmd)?;
+        let (grub_raw, active_raw) = out.split_once(SEP).unwrap_or((&out, ""));
+        let configured = parse_grub_var(grub_raw, "GRUB_CMDLINE_LINUX");
+        let mut configured_all = configured.clone();
+        for tok in parse_grub_var(grub_raw, "GRUB_CMDLINE_LINUX_DEFAULT") {
+            if !configured_all.contains(&tok) {
+                configured_all.push(tok);
+            }
+        }
+        let active: Vec<String> = active_raw.split_whitespace().map(str::to_string).collect();
+
+        let want_present = arg_str_opt(args, "state").unwrap_or("present") != "absent";
+        let desired = desired_cmdline_params(args);
+        let active_matches = if want_present {
+            desired.iter().all(|p| active.iter().any(|a| a == p))
+        } else {
+            desired.iter().all(|p| !active.iter().any(|a| a == p))
+        };
+        let config_matches = if want_present {
+            desired
+                .iter()
+                .all(|p| configured_all.iter().any(|c| c == p))
+        } else {
+            desired.iter().all(|p| !configured.iter().any(|c| c == p))
+        };
+        let reboot_required = config_matches && !active_matches;
+
+        Ok(Observed::present([
+            ("configured", configured.join(" ")),
+            ("configured_all", configured_all.join(" ")),
+            ("active", active.join(" ")),
+            ("reboot_required", reboot_required.to_string()),
+        ]))
+    }
+
+    fn diff(&self, input: &DiffInput) -> Change {
+        let want_present = arg_str_opt(input.args, "state").unwrap_or("present") != "absent";
+        let desired = desired_cmdline_params(input.args);
+        if desired.is_empty() {
+            return Change::Ok;
+        }
+        let configured_all: Vec<&str> = input
+            .observed
+            .get("configured_all")
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        let configured: Vec<&str> = input
+            .observed
+            .get("configured")
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+
+        let mut fields = Vec::new();
+        if want_present {
+            let missing: Vec<&String> = desired
+                .iter()
+                .filter(|p| !configured_all.contains(&p.as_str()))
+                .collect();
+            if !missing.is_empty() {
+                fields.push(FieldDiff::change(
+                    "GRUB_CMDLINE_LINUX",
+                    configured.join(" "),
+                    format!(
+                        "{} (重启后生效)",
+                        missing
+                            .iter()
+                            .map(|s| format!("+{s}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                ));
+            }
+        } else {
+            let present: Vec<&String> = desired
+                .iter()
+                .filter(|p| configured.contains(&p.as_str()))
+                .collect();
+            if !present.is_empty() {
+                fields.push(FieldDiff::change(
+                    "GRUB_CMDLINE_LINUX",
+                    configured.join(" "),
+                    format!(
+                        "{} (重启后生效)",
+                        present
+                            .iter()
+                            .map(|s| format!("-{s}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                ));
+            }
+        }
+
+        if fields.is_empty() {
+            Change::Ok
+        } else {
+            Change::Update(fields)
+        }
+    }
+
+    fn apply(&self, ctx: &dyn Ctx, args: &ResolvedArgs, _c: &Change) -> Result<Outcome> {
+        let grub = grub_file_of(args);
+        let want_present = arg_str_opt(args, "state").unwrap_or("present") != "absent";
+        let desired = desired_cmdline_params(args);
+        let (_, current) = ctx.probe(&format!("cat {} 2>/dev/null || true", sh(grub)))?;
+        let updated = update_grub_cmdline_content(&current, &desired, want_present);
+        ctx.write_file(grub, &updated)?;
+        run_ok(ctx, REGEN_GRUB_CMD)?;
+        ctx.record_structured(crate::structured::StructuredResult {
+            source: Some("kernel_cmdline".into()),
+            warnings: vec![format!(
+                "已更新 {grub} 启动参数({}),需重启主机后在 /proc/cmdline 生效",
+                desired.join(" ")
+            )],
+            reboot_required: true,
+            ..Default::default()
+        });
+        Ok(Outcome::Changed)
+    }
+
+    fn destroy(&self, ctx: &dyn Ctx, args: &ResolvedArgs, obs: &Observed) -> Result<Outcome> {
+        let desired = desired_cmdline_params(args);
+        let configured: Vec<&str> = obs
+            .get("configured")
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        if desired.iter().all(|p| !configured.contains(&p.as_str())) {
+            return Ok(Outcome::Ok);
+        }
+        let grub = grub_file_of(args);
+        let (_, current) = ctx.probe(&format!("cat {} 2>/dev/null || true", sh(grub)))?;
+        let updated = update_grub_cmdline_content(&current, &desired, false);
+        ctx.write_file(grub, &updated)?;
+        run_ok(ctx, REGEN_GRUB_CMD)?;
+        ctx.record_structured(crate::structured::StructuredResult {
+            source: Some("kernel_cmdline".into()),
+            warnings: vec![format!("已从 {grub} 移除启动参数,需重启后生效")],
+            reboot_required: true,
+            ..Default::default()
+        });
+        Ok(Outcome::Changed)
+    }
+}
+
+#[cfg(test)]
+mod kernel_cmdline_tests {
+    use super::*;
+    use crate::ctx::FakeCtx;
+
+    #[test]
+    fn adds_missing_params_regenerates_grub_and_marks_reboot_required() {
+        let grub = "GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX=\"console=ttyS0\"\n";
+        let proc_cmdline = "BOOT_IMAGE=/vmlinuz console=ttyS0\n";
+        let ctx = FakeCtx::new()
+            .on(
+                "cat '/etc/default/grub'",
+                0,
+                &format!("{grub}{SEP}{proc_cmdline}"),
+            )
+            .on("update-grub", 0, "");
+        let mut args = ResolvedArgs::new();
+        args.insert(
+            "params".into(),
+            serde_yaml::from_str("[intel_iommu=on, iommu=pt]").unwrap(),
+        );
+        let obs = KernelCmdline.observe(&ctx, &args).unwrap();
+        let diff = KernelCmdline.diff(&DiffInput {
+            args: &args,
+            observed: &obs,
+            upstream_changed: false,
+        });
+        assert!(matches!(diff, Change::Update(_)), "{diff:?}");
+
+        let apply_ctx =
+            FakeCtx::new()
+                .on("cat '/etc/default/grub'", 0, grub)
+                .on("update-grub", 0, "");
+        let outcome = KernelCmdline.apply(&apply_ctx, &args, &diff).unwrap();
+        assert_eq!(outcome, Outcome::Changed);
+        let written = apply_ctx.written_file("/etc/default/grub").unwrap();
+        assert!(
+            written.contains("GRUB_CMDLINE_LINUX=\"console=ttyS0 intel_iommu=on iommu=pt\""),
+            "{written}"
+        );
+        let sr = apply_ctx.structured_results();
+        assert_eq!(sr.len(), 1);
+        assert!(sr[0].reboot_required);
+    }
+
+    #[test]
+    fn configured_but_not_yet_booted_is_idempotent_with_reboot_required_flag() {
+        let grub = "GRUB_CMDLINE_LINUX=\"intel_iommu=on iommu=pt\"\n";
+        let proc_cmdline = "BOOT_IMAGE=/vmlinuz quiet\n";
+        let ctx = FakeCtx::new().on(
+            "cat '/etc/default/grub'",
+            0,
+            &format!("{grub}{SEP}{proc_cmdline}"),
+        );
+        let mut args = ResolvedArgs::new();
+        args.insert("params".into(), serde_yaml::from_str("[iommu=pt]").unwrap());
+        let obs = KernelCmdline.observe(&ctx, &args).unwrap();
+        assert_eq!(obs.get("reboot_required"), Some("true"));
+        let diff = KernelCmdline.diff(&DiffInput {
+            args: &args,
+            observed: &obs,
+            upstream_changed: false,
+        });
+        assert_eq!(diff, Change::Ok);
     }
 }

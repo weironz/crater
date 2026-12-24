@@ -37,7 +37,7 @@ impl PlanItem {
         if self.no_log {
             return format!("{} {} (no_log)", self.ty, self.id);
         }
-        const KEYS: &[&str] = &["path", "dest", "name", "to", "url", "run", "cmd"];
+        const KEYS: &[&str] = &["path", "dest", "name", "to", "url", "run", "cmd", "script"];
         match KEYS
             .iter()
             .find_map(|k| self.args.get(*k).and_then(|v| v.as_str()))
